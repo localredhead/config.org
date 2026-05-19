@@ -1,0 +1,1661 @@
+#+TITLE: Emacs Configuration
+#+PROPERTY: header-args:emacs-lisp :tangle config.el
+
+* Setup & Environment
+** User & Secrets
+#+BEGIN_SRC emacs-lisp
+(auth-source-pass-enable)
+
+(setq user-full-name    (auth-source-pass-get 'secret "user/full-name")
+      user-mail-address (auth-source-pass-get 'secret "user/email"))
+
+;; Load local secrets from .emacs_secrets.el next to this config if present
+(let ((secrets-file (expand-file-name ".emacs_secrets.el" doom-user-dir)))
+  (when (file-exists-p secrets-file)
+    (load-file secrets-file)))
+#+END_SRC
+
+** Shell & Path
+#+BEGIN_SRC emacs-lisp
+(setq shell-default-term-shell "/bin/zsh")
+(setq python-shell-interpreter "python3")
+
+(when (memq window-system '(mac ns x))
+  (exec-path-from-shell-initialize)
+  (exec-path-from-shell-copy-envs
+   '("AZURE_OPENAI_API_KEY" "AZURE_OPENAI_API_VERSION" "AZURE_OPENAI_API_BASE"
+     "OPEN_API_KEY" "OPEN_API_VERSION" "OPEN_API_BASE"
+     "JIRA_URL" "JIRA_USERNAME" "JIRA_TOKEN" "AWS_REGION" "ANTHROPIC_MODEL" "CLAUDE_CODE_USE_BEDROCK" "AWS_BEARER_TOKEN_BEDROCK" "AWS_ACCESS_KEY_ID" "AWS_SECRET_ACCESS_KEY" "AWS_SESSION_TOKEN" "AWS_PROFILE")))
+
+(setenv "PUPPETEER_EXECUTABLE_PATH" "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+#+END_SRC
+
+** Security
+#+BEGIN_SRC emacs-lisp
+;; Use loopback to avoid GUI pinentry issues
+(setf epa-pinentry-mode 'loopback)
+#+END_SRC
+
+** Speech to text
+#+begin_src emacs-lisp
+;; Sourced from https://github.com/natrys/whisper.el/wiki/MacOS-Configuration#what-should-be-the-value-of-whisper--ffmpeg-input-device
+(defun rk/get-ffmpeg-device ()
+  "Gets the list of devices available to ffmpeg.
+The output of the ffmpeg command is pretty messy, e.g.
+  [AVFoundation indev @ 0x7f867f004580] AVFoundation video devices:
+  [AVFoundation indev @ 0x7f867f004580] [0] FaceTime HD Camera (Built-in)
+  [AVFoundation indev @ 0x7f867f004580] AVFoundation audio devices:
+  [AVFoundation indev @ 0x7f867f004580] [0] Cam Link 4K
+  [AVFoundation indev @ 0x7f867f004580] [1] MacBook Pro Microphone
+so we need to parse it to get the list of devices.
+The return value contains two lists, one for video devices and one for audio devices.
+Each list contains a list of cons cells, where the car is the device number and the cdr is the device name."
+  (unless (string-equal system-type "darwin")
+    (error "This function is currently only supported on macOS"))
+
+  (let ((lines (string-split (shell-command-to-string "ffmpeg -list_devices true -f avfoundation -i dummy || true") "\n")))
+    (cl-loop with at-video-devices = nil
+             with at-audio-devices = nil
+             with video-devices = nil
+             with audio-devices = nil
+             for line in lines
+             when (string-match "AVFoundation video devices:" line)
+             do (setq at-video-devices t
+                      at-audio-devices nil)
+             when (string-match "AVFoundation audio devices:" line)
+             do (setq at-audio-devices t
+                      at-video-devices nil)
+             when (and at-video-devices
+                       (string-match "\\[\\([0-9]+\\)\\] \\(.+\\)" line))
+             do (push (cons (string-to-number (match-string 1 line)) (match-string 2 line)) video-devices)
+             when (and at-audio-devices
+                       (string-match "\\[\\([0-9]+\\)\\] \\(.+\\)" line))
+             do (push (cons (string-to-number (match-string 1 line)) (match-string 2 line)) audio-devices)
+             finally return (list (nreverse video-devices) (nreverse audio-devices)))))
+
+(defun rk/find-device-matching (string type)
+  "Get the devices from `rk/get-ffmpeg-device' and look for a device
+matching `STRING'. `TYPE' can be :video or :audio."
+  (let* ((devices (rk/get-ffmpeg-device))
+         (device-list (if (eq type :video)
+                          (car devices)
+                        (cadr devices))))
+    (cl-loop for device in device-list
+             when (string-match-p string (cdr device))
+             return (car device))))
+
+(defcustom rk/default-audio-device nil
+  "The default audio device to use for whisper.el and outher audio processes."
+  :type 'string)
+
+(defun rk/select-default-audio-device (&optional device-name)
+  "Interactively select an audio device to use for whisper.el and other audio processes.
+If `DEVICE-NAME' is provided, it will be used instead of prompting the user."
+  (interactive)
+  (let* ((audio-devices (cadr (rk/get-ffmpeg-device)))
+         (indexes (mapcar #'car audio-devices))
+         (names (mapcar #'cdr audio-devices))
+         (name (or device-name (completing-read "Select audio device: " names nil t))))
+    (setq rk/default-audio-device (rk/find-device-matching name :audio))
+    (when (boundp 'whisper--ffmpeg-input-device)
+      (setq whisper--ffmpeg-input-device (format ":%s" rk/default-audio-device)))))
+#+end_src
+
+* UI & Editing
+** Theme & UI
+#+BEGIN_SRC emacs-lisp
+;; (setq doom-theme 'chocolate)
+;; (setq doom-theme 'doom-outrun-electric)
+(setq doom-theme 'doom-feather-dark)
+(setq display-line-numbers-type t)
+#+END_SRC
+
+** Inline Color Previews
+Show hex/named colors inline wherever there's syntax highlighting.
+#+BEGIN_SRC emacs-lisp
+(add-hook 'prog-mode-hook #'rainbow-mode)
+(add-hook 'text-mode-hook #'rainbow-mode)
+(add-hook 'conf-mode-hook #'rainbow-mode)
+(add-hook 'org-mode-hook  #'rainbow-mode)
+(add-hook 'org-src-mode-hook #'rainbow-mode)
+#+END_SRC
+
+** Active Window Visual Indicators
+Complete visual feedback for the active window - makes it unmistakable which
+buffer currently has focus.
+
+#+BEGIN_SRC emacs-lisp
+;; Dimmer - dims inactive buffers (per-buffer, works correctly)
+(use-package! dimmer
+  :config
+  (dimmer-mode 1)
+  (setq dimmer-fraction 0.40
+        dimmer-adjustment-mode :foreground)
+  (dimmer-configure-which-key)
+  (dimmer-configure-helm)
+  (dimmer-configure-magit)
+  (setq dimmer-exclusion-regexp-list
+        '("^\\*treemacs" "^\\*which-key" "^\\*echo"))
+)
+
+;; Mode line: High contrast active vs muted inactive
+(set-face-attribute 'mode-line nil
+  :background (face-background 'highlight)
+  :foreground "#ffffff"
+  :box '(:line-width 3 :color "#1c5da0")
+  :weight 'bold)
+
+(set-face-attribute 'mode-line-inactive nil
+  :background "#1a1a1a"
+  :foreground "#444444"
+  :box '(:line-width 1 :color "#333333"))
+
+;; Cursor: Visible only in active window, blinking
+(setq cursor-in-non-selected-windows nil)
+(setq blink-cursor-mode t)
+(setq blink-cursor-interval 0.5)
+(set-face-attribute 'cursor nil :background "#ff6b6b")
+
+;; Stop cursor blinking in inactive windows
+(defun my/update-cursor-blink ()
+  (if (eq (selected-window) (minibuffer-window))
+      (when blink-cursor-mode (blink-cursor-mode -1))
+    (unless blink-cursor-mode (blink-cursor-mode 1))))
+
+(add-hook 'window-selection-change-functions #'my/update-cursor-blink)
+
+;; Window dividers: Thicker, colored border
+(window-divider-mode 1)
+(set-face-attribute 'window-divider nil :foreground "#333333")
+(set-face-attribute 'window-divider-first-pixel nil
+  :foreground (face-background 'highlight) :weight 'bold)
+
+;; Vertical borders
+(set-face-attribute 'vertical-border nil :foreground "#222222")
+
+;; -------------------------------------------------------------------
+;; vterm – give it a mode‑line that follows our active‑window styling
+;; -------------------------------------------------------------------
+(defun my/vterm-mode-line ()
+  "Install a simple mode‑line for `vterm-mode` that respects the
+active‑window faces defined earlier."
+  (setq mode-line-format
+        ;; Show the buffer name; you can customise this string.
+        (list " "                     ; leading space
+              '(:eval (propertize (format " %s" (buffer-name))
+                                 'face (if (eq (selected-window)
+                                              (get-buffer-window (current-buffer)))
+                                           'mode-line
+                                         'mode-line-inactive)))
+              " ")))                 ; trailing space
+
+;; Install the mode‑line when a vterm buffer is created.
+(add-hook 'vterm-mode-hook #'my/vterm-mode-line)
+
+;; Refresh the mode‑line on every window‑selection change
+;; (so the active‑window face updates correctly).
+(add-hook 'window-selection-change-functions
+          (lambda (_win)
+            (when (eq major-mode 'vterm-mode)
+              (my/vterm-mode-line)
+              (force-mode-line-update t))))
+
+;; vterm keybindings: C-n/C-p as down/up arrows (for pi and other REPLs)
+(with-eval-after-load 'vterm
+  (define-key vterm-mode-map (kbd "C-p")
+    (lambda () (interactive) (vterm-send "\e[A")))  ; Up arrow
+  (define-key vterm-mode-map (kbd "C-n")
+    (lambda () (interactive) (vterm-send "\e[B"))))  ; Down arrow
+
+;; Treemacs: Always subdued
+(with-eval-after-load 'treemacs
+  (set-face-attribute 'treemacs-window-background-face nil :background "#111")
+  (set-face-attribute 'treemacs-hl-line-face nil
+    :background "#222" :foreground nil :weight 'normal))
+#+END_SRC
+
+** Keybindings
+#+BEGIN_SRC emacs-lisp
+(key-chord-mode +1)
+
+;; macOS keybindings
+(setq mac-command-modifier 'meta)
+(setq mac-option-modifier 'super)
+
+;; global helpers
+(global-set-key (kbd "C-c x") 'org-capture)
+(global-set-key (kbd "M-T") 'projectile-find-file-in-known-projects)
+(global-set-key (kbd "M-t") 'projectile-find-file)
+;; (global-set-key (kbd "M-q") nil)  ; Unbind unreliable binding
+(global-set-key (kbd "C-c d") 'whisper-run)  ; New: C-c w for dictation
+
+;; chord bindings
+(key-chord-define-global "VV" '+shell/toggle)
+(key-chord-define-global "xg" 'magit-status)
+(key-chord-define-global "xw" 'claude-code-ide-toggle)
+(key-chord-define-global "ww" 'pi-toggle)
+(key-chord-define-global "uu" 'persp-switch)
+(key-chord-define-global "kk" 'kill-whole-line)
+(key-chord-define-global "jj" 'avy-goto-word-1)
+#+END_SRC
+
+** Meeting capture
+Record meetings with mic + system audio, transcribe with whisper.cpp.
+
+*** Dependencies
+#+BEGIN_SRC emacs-lisp
+(require 'cl-lib)
+(require 'json)
+(require 'org)
+(require 'org-id)
+(require 'org-capture)
+#+END_SRC
+
+*** macOS audio device enumeration
+Lists and selects macOS AVFoundation audio devices via ffmpeg.
+#+BEGIN_SRC emacs-lisp
+(defcustom macos-audio-devices-ffmpeg-executable "ffmpeg"
+  "Path or name of the ffmpeg executable."
+  :type 'string
+  :group 'macos-audio-devices)
+
+(defun macos-audio-devices--parse (output)
+  "Parse ffmpeg list-devices OUTPUT.
+Return an alist with keys `video' and `audio', each mapping to an
+alist of (INDEX . NAME) pairs."
+  (let ((lines (split-string output "\n"))
+        (section nil)
+        (video nil)
+        (audio nil))
+    (dolist (line lines)
+      (cond
+       ((string-match-p "AVFoundation video devices:" line)
+        (setq section 'video))
+       ((string-match-p "AVFoundation audio devices:" line)
+        (setq section 'audio))
+       ((and section
+             (string-match "\\[\\([0-9]+\\)\\] \\(.+\\)$" line))
+        (let ((idx (string-to-number (match-string 1 line)))
+              (name (match-string 2 line)))
+          (pcase section
+            ('video (push (cons idx name) video))
+            ('audio (push (cons idx name) audio)))))))
+    (list (cons 'video (nreverse video))
+          (cons 'audio (nreverse audio)))))
+
+(defun macos-audio-devices-list ()
+  "Return current AVFoundation devices as an alist of (video . …) (audio . …).
+Signals an error on non-macOS systems or if ffmpeg is missing."
+  (unless (eq system-type 'darwin)
+    (error "macos-audio-devices only supports macOS"))
+  (unless (executable-find macos-audio-devices-ffmpeg-executable)
+    (error "ffmpeg not found.  Install with: brew install ffmpeg"))
+  (let ((output
+         (with-output-to-string
+           (with-current-buffer standard-output
+             (call-process macos-audio-devices-ffmpeg-executable
+                           nil '(t t) nil
+                           "-hide_banner"
+                           "-f" "avfoundation"
+                           "-list_devices" "true"
+                           "-i" "dummy")))))
+    (macos-audio-devices--parse output)))
+
+(defun macos-audio-devices-find (name-regexp kind)
+  "Return the index of the first KIND device whose name matches NAME-REGEXP.
+KIND is `video' or `audio'.  Returns nil if no match."
+  (let* ((all (macos-audio-devices-list))
+         (devices (cdr (assq kind all))))
+    (cl-loop for (idx . name) in devices
+             when (string-match-p name-regexp name)
+             return idx)))
+
+(defun macos-audio-devices-read (prompt &optional kind)
+  "Prompt the user with PROMPT to pick a device of KIND (default `audio').
+Return a cons (INDEX . NAME), or nil if no devices exist."
+  (let* ((kind (or kind 'audio))
+         (devices (cdr (assq kind (macos-audio-devices-list)))))
+    (cond
+     ((null devices) nil)
+     (t
+      (let* ((names (mapcar #'cdr devices))
+             (choice (completing-read prompt names nil t)))
+        (cl-find choice devices :key #'cdr :test #'string=))))))
+#+END_SRC
+
+*** Core: customs, vars, mode-line
+#+BEGIN_SRC emacs-lisp
+(defgroup meeting-capture nil
+  "Record and transcribe meetings into org-mode."
+  :group 'multimedia
+  :prefix "meeting-capture-")
+
+(defcustom meeting-capture-directory
+  (expand-file-name "meeting-capture" user-emacs-directory)
+  "Directory where session data (WAVs, transcripts, state) is stored."
+  :type 'directory)
+
+(defcustom meeting-capture-whisper-binary "whisper-cli"
+  "Name of the whisper.cpp CLI executable.
+Homebrew installs this as `whisper-cli'.  If you built whisper.cpp
+from source the binary is usually named `main'."
+  :type 'string)
+
+(defcustom meeting-capture-whisper-model
+  (expand-file-name "~/.cache/whisper/ggml-small.en.bin")
+  "Path to the whisper.cpp model file."
+  :type 'file)
+
+(defcustom meeting-capture-whisper-language "en"
+  "Whisper language code.  Use \"auto\" for autodetect."
+  :type 'string)
+
+(defcustom meeting-capture-ffmpeg-executable "ffmpeg"
+  "Path or name of the ffmpeg executable."
+  :type 'string)
+
+(defcustom meeting-capture-blackhole-regexp "BlackHole"
+  "Regexp matching the BlackHole device name in ffmpeg -list_devices output."
+  :type 'regexp)
+
+(defcustom meeting-capture-remembered-devices nil
+  "Cons (MIC-NAME . SYSTEM-NAME) of last-used devices.
+When both names still resolve, no device prompt is shown."
+  :type '(choice (const nil) (cons string string)))
+
+(defcustom meeting-capture-keep-audio t
+  "Whether to keep the recorded WAV file after transcription."
+  :type 'boolean)
+
+(defcustom meeting-capture-ffmpeg-shutdown-timeout 30
+  "Seconds to wait for ffmpeg to exit after sending quit command.
+For long recordings ffmpeg may need extra time to finalize the WAV
+headers.  Increase this if recordings are being killed prematurely."
+  :type 'integer)
+
+(defcustom meeting-capture-whisper-timeout 600
+  "Maximum seconds to allow each whisper transcription to run.
+Set to nil to disable the timeout.  A long meeting (1+ hours) can
+take several minutes to transcribe depending on hardware."
+  :type '(choice (const :tag "No timeout" nil) integer))
+
+(defcustom meeting-capture-whisper-extra-args nil
+  "Additional command-line arguments to pass to whisper.cpp.
+This is a list of strings appended after the built-in arguments."
+  :type '(repeat string))
+
+(defcustom meeting-capture-mode-line-format
+  '(meeting-capture--mode-line-string)
+  "Mode line construct for meeting-capture status."
+  :type 'sexp
+  :risky t)
+
+(defvar meeting-capture--current-session nil
+  "The currently-active session, or nil.")
+
+(defvar meeting-capture--mode-line-string ""
+  "Mode-line indicator updated by recorder state transitions.")
+
+(unless (memq 'meeting-capture-mode-line-format global-mode-string)
+  (setq global-mode-string
+        (append (or global-mode-string '(""))
+                '(meeting-capture-mode-line-format))))
+#+END_SRC
+
+*** Recorder: ffmpeg subprocess + session state
+#+BEGIN_SRC emacs-lisp
+(cl-defstruct (meeting-capture-session
+               (:constructor meeting-capture-recorder--make-session)
+               (:copier meeting-capture-recorder--copy-session))
+  id dir mic-device system-device wav-path
+  started-at ended-at ffmpeg-process
+  org-id org-file
+  (state 'idle)
+  transcript-path)
+
+(defun meeting-capture-recorder--session-file (dir)
+  "Return the path to the persisted session file in DIR."
+  (expand-file-name "session.el" dir))
+
+(defun meeting-capture-recorder--persist (session)
+  "Write SESSION (minus runtime process handle) to disk."
+  (let ((copy (meeting-capture-recorder--copy-session session)))
+    (setf (meeting-capture-session-ffmpeg-process copy) nil)
+    (with-temp-file (meeting-capture-recorder--session-file
+                     (meeting-capture-session-dir copy))
+      (let ((print-length nil)
+            (print-level nil))
+        (prin1 copy (current-buffer))))))
+
+(defun meeting-capture-recorder--load (dir)
+  "Read and return the session struct persisted in DIR."
+  (with-temp-buffer
+    (insert-file-contents (meeting-capture-recorder--session-file dir))
+    (goto-char (point-min))
+    (read (current-buffer))))
+
+(defun meeting-capture-recorder--ffmpeg-args (mic-idx sys-idx wav-path)
+  "Build the ffmpeg arg list for recording MIC-IDX + SYS-IDX into WAV-PATH.
+Output is stereo, 16 kHz, 16-bit PCM (whisper.cpp's native format).
+Left channel is the microphone, right channel is the system audio."
+  (list "-y" "-hide_banner" "-loglevel" "warning"
+        "-f" "avfoundation" "-i" (format ":%d" mic-idx)
+        "-f" "avfoundation" "-i" (format ":%d" sys-idx)
+        "-filter_complex"
+        (concat "[0:a]pan=mono|c0=c0[L];"
+                "[1:a]pan=mono|c0=c0+c1[R];"
+                "[L][R]amerge=inputs=2[a]")
+        "-map" "[a]" "-ac" "2" "-ar" "16000" "-sample_fmt" "s16"
+        wav-path))
+
+(defun meeting-capture-recorder--update-mode-line (text)
+  "Set global mode-line TEXT for recorder status."
+  (setq meeting-capture--mode-line-string
+        (if (string-empty-p text) "" (concat " " text)))
+  (force-mode-line-update t))
+
+(defvar meeting-capture-recorder-finished-hook nil
+  "Hook run with the session struct when recording ends.")
+
+(defun meeting-capture-recorder--sentinel (process event)
+  "Handle ffmpeg PROCESS EVENT transitions."
+  (let ((session (process-get process 'meeting-capture-session)))
+    (cond
+     ((string-match-p "finished\\|exited abnormally\\|killed" event)
+      (setf (meeting-capture-session-ended-at session) (current-time))
+      (setf (meeting-capture-session-ffmpeg-process session) nil)
+      (setf (meeting-capture-session-state session)
+            (if (zerop (process-exit-status process)) 'recorded 'failed))
+      (meeting-capture-recorder--persist session)
+      (meeting-capture-recorder--update-mode-line "")
+      (run-hook-with-args 'meeting-capture-recorder-finished-hook session)))))
+
+(defun meeting-capture-recorder-start (mic-idx sys-idx)
+  "Start a new recording of AVFoundation devices MIC-IDX and SYS-IDX.
+Return the new session struct.  Signals an error if a session is
+already active."
+  (when meeting-capture--current-session
+    (error "A meeting-capture session is already running"))
+  (let* ((id (secure-hash 'sha1 (format "%s-%s" (current-time) (random))))
+         (short-id (substring id 0 12))
+         (dir (expand-file-name short-id meeting-capture-directory))
+         (wav (expand-file-name "audio.wav" dir))
+         (session (meeting-capture-recorder--make-session
+                   :id short-id
+                   :dir dir
+                   :mic-device mic-idx
+                   :system-device sys-idx
+                   :wav-path wav
+                   :started-at (current-time)
+                   :state 'recording)))
+    (make-directory dir t)
+    (meeting-capture-recorder--persist session)
+    (let ((proc (make-process
+                 :name (format "meeting-capture-ffmpeg-%s" short-id)
+                 :buffer (format " *meeting-capture-ffmpeg-%s*" short-id)
+                 :command (cons meeting-capture-ffmpeg-executable
+                                (meeting-capture-recorder--ffmpeg-args
+                                 mic-idx sys-idx wav))
+                 :noquery t
+                 :sentinel #'meeting-capture-recorder--sentinel)))
+      (process-put proc 'meeting-capture-session session)
+      (setf (meeting-capture-session-ffmpeg-process session) proc)
+      (setq meeting-capture--current-session session)
+      (meeting-capture-recorder--update-mode-line "🔴REC")
+      session)))
+
+(defun meeting-capture-recorder-stop ()
+  "Stop the current recording.  Returns the session, or nil if none."
+  (let ((session meeting-capture--current-session))
+    (when session
+      (let ((proc (meeting-capture-session-ffmpeg-process session)))
+        (when (process-live-p proc)
+          ;; Send "q" to stdin for clean shutdown; fallback to SIGTERM
+          (process-send-string proc "q")
+          (let ((deadline (+ (float-time) meeting-capture-ffmpeg-shutdown-timeout)))
+            (while (and (process-live-p proc) (< (float-time) deadline))
+              (sleep-for 0.1)))
+          (when (process-live-p proc)
+            (display-warning 'meeting-capture
+                             (format "ffmpeg did not exit within %ds, killing process (WAV may be incomplete)"
+                                     meeting-capture-ffmpeg-shutdown-timeout)
+                             :warning)
+            (kill-process proc))))
+      (setq meeting-capture--current-session nil)
+      session)))
+#+END_SRC
+
+*** Top-level commands and transcript options
+#+BEGIN_SRC emacs-lisp
+(defun meeting-capture--resolve-remembered ()
+  "Return (MIC-IDX . SYS-IDX) if remembered devices still exist, else nil."
+  (when meeting-capture-remembered-devices
+    (let* ((mic-name (car meeting-capture-remembered-devices))
+           (sys-name (cdr meeting-capture-remembered-devices))
+           (mic (macos-audio-devices-find (regexp-quote mic-name) 'audio))
+           (sys (macos-audio-devices-find (regexp-quote sys-name) 'audio)))
+      (when (and mic sys) (cons mic sys)))))
+
+(defun meeting-capture--pick-devices (&optional force-prompt)
+  "Return (MIC-IDX . SYS-IDX), prompting unless remembered values still resolve.
+Non-nil FORCE-PROMPT always prompts."
+  (or (and (not force-prompt) (meeting-capture--resolve-remembered))
+      (let* ((mic (or (macos-audio-devices-read "Microphone: ")
+                      (error "No audio devices found")))
+             (sys (or (macos-audio-devices-read "System audio (BlackHole): ")
+                      (error "No system audio device available"))))
+        (setq meeting-capture-remembered-devices (cons (cdr mic) (cdr sys)))
+        (customize-save-variable 'meeting-capture-remembered-devices
+                                 meeting-capture-remembered-devices)
+        (cons (car mic) (car sys)))))
+
+(defun meeting-capture-start (&optional arg)
+  "Begin recording a meeting.
+With prefix ARG, force a fresh device prompt instead of reusing the
+remembered pair."
+  (interactive "P")
+  (let* ((devs (meeting-capture--pick-devices arg))
+         (session (meeting-capture-recorder-start (car devs) (cdr devs))))
+    (message "meeting-capture: recording to %s"
+             (meeting-capture-session-wav-path session))))
+
+(defun meeting-capture-stop ()
+  "Stop the current meeting recording."
+  (interactive)
+  (let ((session (meeting-capture-recorder-stop)))
+    (if session
+        (message "meeting-capture: stopped, %.1fs recorded"
+                 (float-time
+                  (time-subtract (meeting-capture-session-ended-at session)
+                                 (meeting-capture-session-started-at session))))
+      (user-error "No active meeting-capture session"))))
+
+(defun meeting-capture-doctor ()
+  "Check all external dependencies and config.  Prints a report."
+  (interactive)
+  (with-output-to-temp-buffer "*meeting-capture-doctor*"
+    (let ((problems 0))
+      (cl-flet ((report (ok label detail)
+                  (princ (format "[%s] %s%s\n"
+                                 (if ok "OK " "FAIL")
+                                 label
+                                 (if detail (concat "\n     " detail) "")))
+                  (unless ok (cl-incf problems))))
+        (report (eq system-type 'darwin)
+                "macOS"
+                (unless (eq system-type 'darwin) "Only macOS is supported"))
+        (let ((ff (executable-find meeting-capture-ffmpeg-executable)))
+          (report ff "ffmpeg"
+                  (unless ff "Install with: brew install ffmpeg")))
+        (let ((wh (executable-find meeting-capture-whisper-binary)))
+          (report wh (format "whisper-cli (%s)" meeting-capture-whisper-binary)
+                  (unless wh "Install with: brew install whisper-cpp")))
+        (let ((mdl (file-exists-p meeting-capture-whisper-model)))
+          (report mdl (format "whisper model (%s)" meeting-capture-whisper-model)
+                  (unless mdl "Download from https://huggingface.co/ggerganov/whisper.cpp")))
+        (let* ((devs (ignore-errors (macos-audio-devices-list)))
+               (bh (and devs (macos-audio-devices-find
+                              meeting-capture-blackhole-regexp 'audio))))
+          (report bh "BlackHole 2ch"
+                  (unless bh "Install: brew install blackhole-2ch && sudo launchctl kickstart -k system/com.apple.audio.coreaudiod")))
+        (princ (format "\n%d problem(s).\n" problems))))))
+
+(defcustom meeting-capture-transcript-directory
+  (expand-file-name "~/Documents/Transcripts/")
+  "Directory where final transcripts are saved.
+If nil, transcripts stay in the session directory."
+  :type '(choice (const :tag "Session directory" nil) directory))
+
+(defcustom meeting-capture-copy-to-clipboard nil
+  "If non-nil, copy the transcript to the kill ring after transcription."
+  :type 'boolean)
+
+(defcustom meeting-capture-prompt-for-location nil
+  "If non-nil, ask the user where to save the transcript.
+When nil, use `meeting-capture-transcript-directory'."
+  :type 'boolean)
+
+(defcustom meeting-capture-open-transcript-after nil
+  "If non-nil, automatically open the transcript in a buffer after completion."
+  :type 'boolean)
+
+(defun meeting-capture-toggle ()
+  "Toggle recording: start if idle, stop if recording."
+  (interactive)
+  (if meeting-capture--current-session
+      (meeting-capture-stop)
+    (meeting-capture-start)))
+#+END_SRC
+
+*** Transcribe: whisper.cpp + diarization merge
+#+BEGIN_SRC emacs-lisp
+(defun meeting-capture-transcribe--split-args (stereo me them)
+  "Return ffmpeg arg list splitting STEREO into mono ME and THEM channels.
+Uses pan filter to extract left (me) and right (them) channels as mono files."
+  (list "-y" "-hide_banner" "-loglevel" "warning"
+        "-i" stereo
+        "-filter_complex" "[0:a]pan=mono|c0=c0[me];[0:a]pan=mono|c0=c1[them]"
+        "-map" "[me]" "-ac" "1" me
+        "-map" "[them]" "-ac" "1" them))
+
+(defun meeting-capture-transcribe--whisper-args (wav-path)
+  "Return whisper.cpp arg list for transcribing WAV-PATH.
+Produces JSON output next to the WAV as <wav>.json.
+Includes flags to suppress hallucination on silent segments."
+  (append
+   (list "-m" meeting-capture-whisper-model
+         "-l" meeting-capture-whisper-language
+         "-f" wav-path
+         "-oj"
+         "-of" (file-name-sans-extension wav-path)
+         "--entropy-thold" "2.0"
+         "--no-speech-thold" "0.8"
+         "--logprob-thold" "-0.5"
+         "--suppress-nst")
+   meeting-capture-whisper-extra-args))
+
+(defun meeting-capture-transcribe--parse-json (json-string)
+  "Parse whisper.cpp JSON-STRING into a list of segment plists.
+Each segment is (:from MS :to MS :text STRING)."
+  (let* ((json-object-type 'alist)
+         (json-array-type 'list)
+         (data (json-parse-string json-string :object-type 'alist))
+         (items (alist-get 'transcription data)))
+    (mapcar
+     (lambda (seg)
+       (let ((offsets (alist-get 'offsets seg)))
+         (list :from (alist-get 'from offsets)
+               :to   (alist-get 'to offsets)
+               :text (string-trim (alist-get 'text seg)))))
+     items)))
+
+(defun meeting-capture-transcribe--merge (me-segments them-segments)
+  "Merge ME-SEGMENTS and THEM-SEGMENTS into one list sorted by :from.
+Each output segment gets a :speaker of \"Me\" or \"Them\"."
+  (let ((tagged
+         (append
+          (mapcar (lambda (s) (plist-put (copy-sequence s) :speaker "Me"))
+                  me-segments)
+          (mapcar (lambda (s) (plist-put (copy-sequence s) :speaker "Them"))
+                  them-segments))))
+    (sort tagged (lambda (a b) (< (plist-get a :from) (plist-get b :from))))))
+
+(defun meeting-capture-transcribe--format-ms (ms)
+  "Format MS milliseconds as MM:SS."
+  (let* ((total-sec (/ ms 1000))
+         (min (/ total-sec 60))
+         (sec (mod total-sec 60)))
+    (format "%02d:%02d" min sec)))
+
+(defun meeting-capture-transcribe--format (segments)
+  "Format merged SEGMENTS as a human-readable transcript string."
+  (mapconcat
+   (lambda (s)
+     (format "[%s] %s: %s"
+             (meeting-capture-transcribe--format-ms (plist-get s :from))
+             (plist-get s :speaker)
+             (plist-get s :text)))
+   segments "\n"))
+
+(defvar meeting-capture-transcribe-finished-hook nil
+  "Hook run with the session struct after transcription completes.")
+
+(defun meeting-capture-transcribe--run-async (name command on-success on-failure &optional timeout)
+  "Run COMMAND asynchronously.  Call ON-SUCCESS on exit 0, ON-FAILURE otherwise.
+Optional TIMEOUT in seconds kills the process and calls ON-FAILURE if exceeded."
+  (let* ((buf (generate-new-buffer (format " *%s*" name)))
+         (timer nil)
+         (proc (make-process
+                :name name
+                :buffer buf
+                :command command
+                :noquery t
+                :sentinel
+                (lambda (p event)
+                  (when (memq (process-status p) '(exit signal))
+                    (when timer (cancel-timer timer))
+                    (let ((status (process-exit-status p))
+                          (stderr (with-current-buffer buf (buffer-string))))
+                      (kill-buffer buf)
+                      (if (and (eq (process-status p) 'exit) (zerop status))
+                          (funcall on-success)
+                        (funcall on-failure stderr))))))))
+    (when timeout
+      (setq timer (run-with-timer
+                   timeout nil
+                   (lambda ()
+                     (when (process-live-p proc)
+                       (kill-process proc))))))
+    proc))
+
+(defun meeting-capture-transcribe--format-error (err)
+  "Format ERR, noting if it looks like a timeout kill."
+  (if (string-empty-p (string-trim err))
+      (format "Process killed (likely exceeded %ds timeout). \
+Try increasing `meeting-capture-whisper-timeout' or using a smaller model."
+              (or meeting-capture-whisper-timeout 0))
+    err))
+
+(defun meeting-capture-transcribe--determine-path (session)
+  "Determine the final transcript path based on user preferences."
+  (cond
+   (meeting-capture-prompt-for-location
+    (read-file-name "Save transcript to: "
+                    (or meeting-capture-transcript-directory
+                        (meeting-capture-session-dir session))
+                    nil nil
+                    (format "meeting-%s.txt"
+                            (format-time-string "%Y-%m-%d-%H%M"
+                                                (meeting-capture-session-started-at session)))))
+   (meeting-capture-transcript-directory
+    (let ((dir meeting-capture-transcript-directory))
+      (unless (file-directory-p dir)
+        (make-directory dir t))
+      (expand-file-name
+       (format "meeting-%s.txt"
+               (format-time-string "%Y-%m-%d-%H%M"
+                                   (meeting-capture-session-started-at session)))
+       dir)))
+   (t
+    (expand-file-name "transcript.txt"
+                      (meeting-capture-session-dir session)))))
+
+(defun meeting-capture-transcribe--save-to-final-location (content path)
+  "Save CONTENT to PATH, creating parent directory if needed."
+  (let ((dir (file-name-directory path)))
+    (when dir
+      (unless (file-directory-p dir)
+        (make-directory dir t)))
+    (with-temp-file path (insert content))))
+
+(defun meeting-capture-transcribe--fail (session stage err)
+  "Mark SESSION as failed at STAGE and alert the user with ERR details."
+  (setf (meeting-capture-session-state session) 'failed)
+  (meeting-capture-recorder--persist session)
+  (meeting-capture-recorder--update-mode-line "❌FAIL")
+  (display-warning 'meeting-capture
+                   (format "Transcription failed at '%s' stage.\n\nError: %s\n\nSession dir: %s"
+                           stage err (meeting-capture-session-dir session))
+                   :error))
+
+(defun meeting-capture-transcribe--step-merge (session me them)
+  "Load both JSON outputs, merge, write transcript, finish.
+Uses `run-with-timer' to escape the process sentinel context before
+any interactive prompts (e.g. `read-file-name') which cannot reliably
+run inside sentinels."
+  (run-with-timer
+   0 nil
+   (lambda ()
+     (condition-case err
+         (let* ((me-json (concat (file-name-sans-extension me) ".json"))
+                (them-json (concat (file-name-sans-extension them) ".json"))
+                (me-segs (meeting-capture-transcribe--parse-json
+                          (with-temp-buffer (insert-file-contents me-json) (buffer-string))))
+                (them-segs (meeting-capture-transcribe--parse-json
+                            (with-temp-buffer (insert-file-contents them-json) (buffer-string))))
+                (merged (meeting-capture-transcribe--merge me-segs them-segs))
+                (formatted (meeting-capture-transcribe--format merged))
+                (final-path (meeting-capture-transcribe--determine-path session))
+                (session-path (expand-file-name "transcript.txt"
+                                                (meeting-capture-session-dir session))))
+           (with-temp-file session-path (insert formatted))
+           (meeting-capture-transcribe--save-to-final-location formatted final-path)
+           (setf (meeting-capture-session-transcript-path session) final-path
+                 (meeting-capture-session-state session) 'done)
+           (meeting-capture-recorder--persist session)
+           (meeting-capture-recorder--update-mode-line "")
+           (when meeting-capture-copy-to-clipboard
+             (kill-new formatted)
+             (message "meeting-capture: transcript copied to clipboard"))
+           (when meeting-capture-open-transcript-after
+             (find-file final-path))
+           (unless meeting-capture-keep-audio
+             (dolist (f (list (meeting-capture-session-wav-path session) me them))
+               (when (file-exists-p f) (delete-file f))))
+           (display-warning 'meeting-capture
+                            (format "Transcription complete!\nSaved to: %s" final-path)
+                            :info)
+           (run-hook-with-args 'meeting-capture-transcribe-finished-hook session))
+       (error
+        (meeting-capture-transcribe--fail session "merge" (error-message-string err)))))))
+
+(defun meeting-capture-transcribe--step-whisper (session me them)
+  "Transcribe ME then THEM, then merge."
+  (meeting-capture-recorder--update-mode-line "📝WHISPER(1/2)")
+  (meeting-capture-transcribe--run-async
+   "meeting-capture-whisper-me"
+   (cons meeting-capture-whisper-binary
+         (meeting-capture-transcribe--whisper-args me))
+   (lambda ()
+     (meeting-capture-recorder--update-mode-line "📝WHISPER(2/2)")
+     (meeting-capture-transcribe--run-async
+      "meeting-capture-whisper-them"
+      (cons meeting-capture-whisper-binary
+            (meeting-capture-transcribe--whisper-args them))
+      (lambda ()
+        (meeting-capture-transcribe--step-merge session me them))
+      (lambda (err)
+        (meeting-capture-transcribe--fail session "whisper-them"
+                                          (meeting-capture-transcribe--format-error err)))
+      meeting-capture-whisper-timeout))
+   (lambda (err)
+     (meeting-capture-transcribe--fail session "whisper-me"
+                                       (meeting-capture-transcribe--format-error err)))
+   meeting-capture-whisper-timeout))
+
+(defun meeting-capture-transcribe-session (session)
+  "Run the full transcription pipeline for SESSION.
+Refuses to run if the session state is `failed' (e.g. ffmpeg was killed)."
+  (if (eq (meeting-capture-session-state session) 'failed)
+      (progn
+        (display-warning 'meeting-capture
+                         (format "Recording failed — skipping transcription.\nSession dir: %s"
+                                 (meeting-capture-session-dir session))
+                         :error)
+        (meeting-capture-recorder--update-mode-line "❌FAIL"))
+    (setf (meeting-capture-session-state session) 'transcribing)
+    (meeting-capture-recorder--persist session)
+    (meeting-capture-recorder--update-mode-line "📝SPLIT")
+    (message "meeting-capture: transcription started (this may take a while for long recordings)")
+    (let* ((dir (meeting-capture-session-dir session))
+           (stereo (meeting-capture-session-wav-path session))
+           (me (expand-file-name "me.wav" dir))
+           (them (expand-file-name "them.wav" dir)))
+      (meeting-capture-transcribe--run-async
+       "meeting-capture-split"
+       (cons meeting-capture-ffmpeg-executable
+             (meeting-capture-transcribe--split-args stereo me them))
+       (lambda () (meeting-capture-transcribe--step-whisper session me them))
+       (lambda (err)
+         (meeting-capture-transcribe--fail session "split" err))))))
+
+(add-hook 'meeting-capture-recorder-finished-hook
+          #'meeting-capture-transcribe-session)
+#+END_SRC
+
+*** Org-capture integration
+#+BEGIN_SRC emacs-lisp
+(declare-function org-capture-get "org-capture" (prop &optional local))
+
+(defconst meeting-capture-org-placeholder
+  "(meeting-capture: transcription pending…)"
+  "Text inserted into the capture entry while transcription is in flight.")
+
+(defvar meeting-capture--active-session nil
+  "The session struct for the currently active capture.")
+
+(defvar meeting-capture--capture-file nil
+  "Target file for the current capture.")
+
+(defvar meeting-capture--capture-parent nil
+  "Parent headline for the current capture (or nil).")
+
+(defun meeting-capture-org--insert-transcript (id transcript-path)
+  "Locate the entry with org ID and replace the placeholder with TRANSCRIPT-PATH contents."
+  (let ((marker (org-id-find id 'marker)))
+    (unless marker
+      (error "meeting-capture: cannot find org-id %s" id))
+    (with-current-buffer (marker-buffer marker)
+      (save-excursion
+        (goto-char marker)
+        (let* ((bounds (org-element-property :contents-end (org-element-at-point)))
+               (end (or bounds (save-excursion (org-end-of-subtree t t) (point))))
+               (transcript (with-temp-buffer
+                             (insert-file-contents transcript-path)
+                             (buffer-string)))
+               (replaced nil))
+          (save-restriction
+            (narrow-to-region marker end)
+            (goto-char (point-min))
+            (when (search-forward meeting-capture-org-placeholder nil t)
+              (replace-match transcript t t)
+              (setq replaced t)))
+          (unless replaced
+            (goto-char end)
+            (unless (bolp) (insert "\n"))
+            (insert "\n" transcript "\n"))
+          (save-buffer))))))
+
+(defun meeting-capture-org--get-target-location ()
+  "Return (FILE . HEADING) for the current capture target.
+Handles various org-capture target types."
+  (let ((target (org-capture-get :target)))
+    (cond
+     ((and (listp target) (eq (car target) 'file))
+      (cons (cadr target) nil))
+     ((and (listp target) (eq (car target) 'file+headline))
+      (cons (cadr target) (caddr target)))
+     ((and (listp target) (eq (car target) 'file+olp))
+      (cons (cadr target) (car (last target))))
+     ((and (listp target) (eq (car target) 'file+function))
+      (cons (cadr target) nil))
+     ((and (listp target) (eq (car target) 'function))
+      (cons (buffer-file-name (org-capture-get :buffer)) nil))
+     (t (cons (buffer-file-name) nil)))))
+
+(defun meeting-capture-org-start (&optional file heading)
+  "Start a meeting recording and prepare capture to FILE under HEADING.
+If FILE is nil, use the file from `org-capture'.
+If HEADING is nil, capture at end of file.
+Interactively, prompt for FILE and use current capture settings."
+  (interactive)
+  (let ((target-file (or file
+                         (car (meeting-capture-org--get-target-location))
+                         (read-file-name "Capture file: ")))
+        (target-heading (or heading
+                            (cdr (meeting-capture-org--get-target-location)))))
+    (setq meeting-capture--capture-file target-file
+          meeting-capture--capture-parent target-heading)
+    (let* ((devs (meeting-capture--pick-devices nil))
+           (session (meeting-capture-recorder-start (car devs) (cdr devs))))
+      (setq meeting-capture--active-session session)
+      (message "meeting-capture: recording started for %s" target-file))))
+
+(defun meeting-capture-org--capture-finalize ()
+  "Finalize hook: create entry and bind session to it.
+At finalize time we are in the target buffer, so `buffer-file-name'
+is authoritative (the hook-time value may be wrong for `function' targets)."
+  (when meeting-capture--active-session
+    (let* ((session meeting-capture--active-session)
+           (file (or (buffer-file-name) meeting-capture--capture-file))
+           (id (org-id-get-create)))
+      (save-excursion
+        (insert "\n" meeting-capture-org-placeholder "\n"))
+      (setf (meeting-capture-session-org-id session) id
+            (meeting-capture-session-org-file session) file)
+      (meeting-capture-recorder--persist session)
+      (setq meeting-capture--active-session nil
+            meeting-capture--capture-file nil
+            meeting-capture--capture-parent nil))))
+
+(defun meeting-capture-org--on-transcribed (session)
+  "Hook target for `meeting-capture-transcribe-finished-hook'."
+  (when (meeting-capture-session-org-id session)
+    (meeting-capture-org--insert-transcript
+     (meeting-capture-session-org-id session)
+     (meeting-capture-session-transcript-path session))))
+
+(defun meeting-capture-org-reinsert (dir)
+  "Given session DIR, re-run the transcript insertion step.
+Useful when the insertion failed (e.g. Emacs was closed before the
+sentinel fired)."
+  (interactive "DSession dir: ")
+  (let ((session (meeting-capture-recorder--load dir)))
+    (unless (meeting-capture-session-transcript-path session)
+      (user-error "Session %s has no transcript yet" dir))
+    (meeting-capture-org--insert-transcript
+     (meeting-capture-session-org-id session)
+     (meeting-capture-session-transcript-path session))
+    (message "meeting-capture: reinserted transcript for %s"
+             (meeting-capture-session-id session))))
+
+(defun meeting-capture-org-capture-start ()
+  "Start recording in preparation for an org-capture.
+Use before triggering `org-capture' to begin recording early."
+  (interactive)
+  (meeting-capture-org-start))
+
+(defun meeting-capture-org-setup ()
+  "Install the org-capture and transcription hooks."
+  (add-hook 'org-capture-before-finalize-hook #'meeting-capture-org--capture-finalize)
+  (add-hook 'meeting-capture-transcribe-finished-hook
+            #'meeting-capture-org--on-transcribed))
+#+END_SRC
+
+*** My configuration
+#+BEGIN_SRC emacs-lisp
+(meeting-capture-org-setup)
+
+;; Configure whisper.cpp model
+(setq meeting-capture-whisper-model
+      (expand-file-name "~/.cache/whisper/ggml-large-v3-turbo.bin"))
+
+;; Transcript handling: prompt for save location and copy to clipboard
+(setq meeting-capture-directory "~/Initiatives/transcripts")
+(setq meeting-capture-prompt-for-location t)
+(setq meeting-capture-copy-to-clipboard t)
+(setq meeting-capture-open-transcript-after t)
+
+;; Single key toggle for stopping recordings
+(global-set-key (kbd "C-c m s") 'meeting-capture-toggle)
+(global-set-key (kbd "C-c m d") 'meeting-capture-doctor)
+#+END_SRC
+
+** Org Download
+#+BEGIN_SRC emacs-lisp
+;; org-download setup to paste images.
+(use-package! org-download
+  :after org
+  :defer nil
+  :custom
+  (org-download-method 'directory)
+  (org-download-image-dir "images")
+  (org-download-heading-lvl nil)
+  (org-download-timestamp "%Y%m%d-%H%M%S_")
+  (org-image-actual-width 500)
+  (org-download-screenshot-method "/opt/homebrew/bin/pngpaste %s")
+  :bind
+  ("C-M-y" . org-download-screenshot))
+
+;; Drag-and-drop to `dired`
+(add-hook 'dired-mode-hook 'org-download-enabl)
+;; Launch graphql mode for prisma schema files
+(add-to-list 'auto-mode-alist '("\\.prisma\\'" . graphql-mode))
+
+;; Force write of read-only buffers
+(defun break-in ()
+  (interactive)
+  (comint-mode)
+  (setq buffer-read-only nil)
+  (compilation-shell-minor-mode))
+
+(setq httpd-port 3000)
+(setq ido-flex-match t)
+
+(use-package! uv-mode
+  :hook (python-mode . uv-mode-auto-activate-hook))
+
+;; Restclient configuration - enable evaluation in restclient buffers
+(use-package! restclient
+  :config
+  (setq restclient-enable-eval t))
+
+#+END_SRC
+
+** Development (LSP, DAP)
+#+BEGIN_SRC emacs-lisp
+(add-hook 'typescript-mode-hook 'lsp-deferred)
+(add-hook 'javascript-mode-hook 'lsp-deferred)
+(add-hook 'ruby-mode-hook 'lsp-deferred)
+#+END_SRC
+
+** AI & Automation
+#+BEGIN_SRC emacs-lisp
+;; Model Context Protocol servers
+(setq mcp-hub-servers
+      '(("filesystem" . (:command "npx"
+                         :args ("-y" "@modelcontextprotocol/server-filesystem")
+                         :roots ("~/Initiatives/")))
+        ("mcp-atlassian" . (:command "uvx"
+                             :args ("mcp-atlassian"
+                                    (concat "--jira-url="      (or (getenv "JIRA_URL") ""))
+                                    (concat "--jira-username=" (or (getenv "JIRA_USERNAME") ""))
+                                    (concat "--jira-token="    (or (getenv "JIRA_TOKEN") "")))))))
+
+;; Copilot
+(use-package! copilot
+  :hook (prog-mode . copilot-mode)
+  :bind (:map copilot-completion-map
+              ("<tab>" . 'copilot-accept-completion)
+              ("TAB" . 'copilot-accept-completion)
+              ("C-TAB" . 'copilot-accept-completion-by-word)
+              ("C-<tab>" . 'copilot-accept-completion-by-word)))
+
+;; GPTel (Azure OpenAI)
+(use-package! gptel
+  :config
+  (setq! gptel-api-key (or (getenv "AWS_BEARER_TOKEN_BEDROCK")
+                           (getenv "AZURE_OPENAI_API_KEY")))
+  (setq
+   gptel-default-mode 'org-mode
+   gptel-model 'claude-sonnet-4-5-20250929
+   gptel-backend
+   (gptel-make-bedrock "Bedrock"
+     ;; optionally enable streaming
+     :stream nil
+     :region "us-east-1"
+     ;; subset of gptel--bedrock-models
+     ;; Model region for cross-region inference profiles. Required for models such
+     ;; as Claude without on-demand throughput support. One of 'apac, 'eu or 'us.
+     ;; https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-use.html
+     :model-region 'us)))
+
+;; Azure backend is configured from env vars. Set GPTEL_AZURE_HOST,
+;; GPTEL_AZURE_ENDPOINT, and AZURE_OPENAI_API_KEY (e.g. via ~/.emacs_secrets.el
+;; or your shell). The block is a no-op when the host or key is unset.
+(let ((azure-host (getenv "GPTEL_AZURE_HOST"))
+      (azure-endpoint (or (getenv "GPTEL_AZURE_ENDPOINT")
+                          "/openai/deployments/gpt-5/chat/completions?api-version=2025-01-01-preview"))
+      (azure-key (getenv "AZURE_OPENAI_API_KEY")))
+  (when (and azure-host azure-key)
+    (gptel-make-azure "ST Azure"
+      :protocol "https"
+      :host azure-host
+      :endpoint azure-endpoint
+      :stream t
+      :key azure-key
+      :models '(GPT-5))))
+
+;; Aider CE
+(use-package aider
+  :config
+  (let ((api-key (or (getenv "AZURE_OPENAI_API_KEY") (getenv "OPEN_API_KEY")))
+        (api-version (or (getenv "AZURE_OPENAI_API_VERSION") (getenv "OPEN_API_VERSION") "2025-01-01-preview"))
+        (api-base (or (getenv "AZURE_OPENAI_API_BASE") (getenv "OPEN_API_BASE"))))
+    (when api-key (setenv "AZURE_API_KEY" api-key))
+    (setenv "AZURE_API_VERSION" api-version)
+    (setenv "AZURE_API_BASE" api-base))
+  (setq aider-args '("--model" "azure/gpt-5" "--no-auto-accept-architect")))
+
+(use-package! ob-aider
+  :after org
+  :config
+  (add-to-list 'org-babel-load-languages '(aider . t))
+  (org-babel-do-load-languages 'org-babel-load-languages org-babel-load-languages))
+
+;; Aidermacs (uses aider CE)
+;; (use-package aidermacs
+;;   :bind (("C-c a" . aidermacs-transient-menu))
+;;   :config
+;;   (let ((bearer-token (getenv "AWS_BEARER_TOKEN_BEDROCK")))
+;;     (when bearer-token
+;;       (setenv "AWS_BEARER_TOKEN" bearer-token)))
+;;   :custom
+;;   (aidermacs-default-chat-mode 'architect)
+;;   (aidermacs-default-model "bedrock_converse/anthropic.claude-opus-4-6-v1")
+;;   (aidermacs-editor-model "bedrock_converse/anthropic.claude-sonnet-4-5")
+;;   (aidermacs-weak-model "bedrock_converse/anthropic.claude-haiku-3-5")
+;;   (aidermacs-backend 'vterm)
+;;   (aidermacs-vterm-use-theme-colors nil))
+
+(use-package aidermacs
+  :bind (("C-c a" . aidermacs-transient-menu))
+  :config
+  (let ((api-key (or (getenv "AZURE_OPENAI_API_KEY") (getenv "OPEN_API_KEY")))
+        (api-version (or (getenv "AZURE_OPENAI_API_VERSION") (getenv "OPEN_API_VERSION") "2025-04-01-preview"))
+        (api-base (or (getenv "AZURE_OPENAI_API_BASE") (getenv "OPEN_API_BASE"))))
+    (when api-key
+      (setenv "OPEN_API_KEY" api-key)
+      (setenv "AZURE_API_KEY" api-key)
+      (setenv "AZURE_OPENAI_API_KEY" api-key))
+    (setenv "OPEN_API_VERSION" api-version)
+    (setenv "AZURE_API_VERSION" api-version)
+    (setenv "AZURE_OPENAI_API_VERSION" api-version)
+    (setenv "OPEN_API_BASE" api-base)
+    (setenv "AZURE_API_BASE" api-base))
+  :custom
+  (aidermacs-default-chat-mode 'architect)
+  (aidermacs-default-model "azure/gpt-5.1")
+  (aidermacs-editor-model "azure/gpt-5.1")
+  (aidermacs-weak-model "azure/o4-mini")
+  (aidermacs-backend 'vterm)
+  (aidermacs-vterm-use-theme-colors nil))
+
+;; (setq claude-code-ide-cli-debug t)
+;; (setq claude-code-ide-debug t)
+#+END_SRC
+
+* Org Mode
+** Core Settings & Behavior
+#+BEGIN_SRC emacs-lisp
+(after! org
+  (setq org-directory "~/Initiatives"
+        org-agenda-diary-file "~/Initiatives/diary.org"
+        org-agenda-dim-blocked-tasks t
+        org-agenda-use-time-grid t
+        org-agenda-hide-tags-regexp "\\w+"
+        org-agenda-compact-blocks nil
+        org-agenda-block-separator 61
+        org-agenda-skip-scheduled-if-done t
+        org-agenda-skip-deadline-if-done t
+        org-enforce-todo-checkbox-dependencies t
+        org-enforce-todo-dependencies t
+        org-agenda-file-regexp "\\`\\([^.].*\\.org\\|[0-9]\\{8\\}\\(\\.gpg\\)?\\)\\'"
+        org-habit-show-habits t
+        org-logseq-dir "~/Initiatives/journals/"
+        org-journal-dir "~/Initiatives/journals/"
+        org-excalidraw-directory "~/Initiatives/assets/"
+        ob-mermaid-cli-path "/opt/homebrew/bin/mmdc"
+        org-outline-path-complete-in-steps nil
+        org-refile-allow-creating-parent-nodes 'confirm
+        org-try-structure-completion t
+        org-journal-enable-agenda-integration t
+        org-icalendar-store-UID t
+        org-icalendar-include-todo "all"
+        org-icalendar-combined-agenda-file "~/Initiatives/journals/org-journal.ics"
+        org-enable-org-journal-support t
+        org-journal-file-format "%Y_%m_%d.org"
+        org-journal-carryover-items "TODO=\"TODO\"|TODO=\"DOING\""
+        org-log-done 'note
+        org-todo-keywords '((sequence "TODO" "DOING" "WAITING" "|" "DONE")))
+
+  (defvar levi/agenda-file (expand-file-name "agenda.org" org-directory))
+  (defvar levi/journal-time-format "%R ")
+  (require 'org-datetree)
+  (setq org-agenda-files (list levi/agenda-file)
+        org-default-notes-file levi/agenda-file)
+
+  (require 'ob-html-chrome)
+  (require 'ox-beamer)
+  (require 'ox-confluence)
+  (require 'ox-reveal)
+
+  (setq org-refile-targets
+        '((nil :maxlevel . 9)
+          (org-agenda-files :maxlevel . 3)
+          (org-buffer-list :maxlevel . 2))))
+
+(after! (org ob-ditaa)
+  (setq org-ditaa-jar-path "/opt/homebrew/bin/ditaa"))
+
+;; (use-package! ob-ipython
+;;   :after org
+;;   :config
+;;   (add-to-list 'org-babel-load-languages '(ipython . t))
+;;   (org-babel-do-load-languages 'org-babel-load-languages org-babel-load-languages))
+
+(with-eval-after-load 'org
+  (org-babel-do-load-languages
+   'org-babel-load-languages
+   org-babel-load-languages))
+
+(with-eval-after-load 'ox-latex
+  (add-to-list 'org-latex-classes '("letter" "\\documentclass{letter}")))
+
+;; Jira
+(use-package! jira
+  :config
+  (setq jira-base-url (or (getenv "JIRA_URL") "")
+        jira-username (or (getenv "JIRA_USERNAME") "")
+        jira-token (or (getenv "JIRA_TOKEN") "")
+        jira-token-is-personal-access-token nil
+        jira-api-version 3))
+#+END_SRC
+
+** Helper Functions
+#+BEGIN_SRC emacs-lisp
+(defun org-new-file ()
+  (interactive)
+  (let ((name (read-string "Filename: ")))
+    (expand-file-name (format "%s.org" name) "~/Initiatives/")))
+(defun org-new-distraction-file ()
+  (interactive)
+  (let ((name (read-string "Filename: ")))
+    (expand-file-name (format "%s.org" name) "~/Initiatives/distractions/")))
+(defun org-new-project-file ()
+  (interactive)
+  (let ((name (read-string "Filename: ")))
+    (expand-file-name (format "%s.org" name) "~/Initiatives/projects/")))
+(defun org-new-board-file ()
+  (interactive)
+  (let ((name (read-string "Filename: ")))
+    (expand-file-name (format "%s.trello" name) "~/Initiatives/projects/boards/")))
+(defun org-new-blog-post ()
+  (interactive)
+  (let ((name (read-string "Filename: ")))
+    (expand-file-name (format "%s.org" name) "~/Initiatives/org/blog/posts/")))
+(defun org-journal-find-location ()
+  (set-buffer (find-file-noselect levi/agenda-file))
+  (org-datetree-find-date-create (calendar-gregorian-from-absolute (org-today)))
+  (org-back-to-heading t)
+  (setq levi/capture-star-prefix (levi--datetree-child-stars))
+  (org-end-of-subtree t t)
+  (unless (bolp) (newline)))
+
+(defvar levi/capture-scheduled-date nil)
+(defvar levi/capture-star-prefix "*")
+
+(defun levi--datetree-child-stars ()
+  (make-string (1+ (or (org-current-level) 0)) ?*))
+
+(defun org-journal-date-location (&optional scheduled-time)
+  (let ((scheduled-time (or scheduled-time (org-read-date nil nil nil "Date:"))))
+    (setq levi/capture-scheduled-date scheduled-time)
+    (with-current-buffer (find-file-noselect levi/agenda-file)
+      (let* ((ts (org-parse-time-string scheduled-time))
+             (date (list (nth 4 ts) (nth 3 ts) (nth 5 ts))))
+        (org-datetree-find-date-create date)
+        (org-back-to-heading t)
+        (setq levi/capture-star-prefix (levi--datetree-child-stars))
+        (org-end-of-subtree t t)
+        (unless (bolp) (newline))))))
+#+END_SRC
+
+** Org Agenda & Scheduling
+#+BEGIN_SRC emacs-lisp
+(with-eval-after-load 'org
+  (setq org-trello-files '("~/Initiatives/projects/boards")))
+#+END_SRC
+
+** Capture Templates
+#+BEGIN_SRC emacs-lisp
+(after! org
+  (setq org-capture-templates
+        '(("m" "Meeting or Phone Call Note" plain
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) Meeting for %^{What?} :MEETING:%^G
+%?
+%U
+%i
+" :prepend t)
+          ("c" "Meeting Capture" entry
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) %^{Title} :MEETING:%^G
+:PROPERTIES:
+:CAPTURED: %U
+:END:
+
+(meeting-capture: transcription pending…)
+
+%?
+" :prepend t :hook meeting-capture-org-capture-start)
+          ("l" "Link" plain
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) Link: %(org-cliplink-capture) :LINKS:%^G
+%?
+%U
+%i
+" :prepend t)
+          ("r" "Random Thoughts, Ideas, Interruptions" plain
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) %^{What's so important?} :RANDOM:%^G
+%?
+%U
+" :prepend t)
+          ("w" "Add a note for a project" plain
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) %^{Note} :PROJECT:%^G
+%?
+%U
+%i
+" :prepend t)
+          ("B" "New Blog Post" plain
+           (file org-new-blog-post)
+           "
+,#+title:  %^{title}
+,#+date: <%<%Y-%m-%d>>
+,#+keywords: draft
+,#+exclude_tags: noexport
+,#+setupfile: ../org-templates/post.org
+
+
+,* %?
+" :jump-to-captured t)
+          ("o" "New Org File" plain
+           (file org-new-file)
+           "* %^{headline}
+%?
+%i
+,** Tasks
+,** Notes
+,** Links
+" :jump-to-captured t)
+          ("b" "New Board File" plain
+           (file org-new-board-file)
+           "
+,:PROPERTIES:
+,#+STARTUP: content
+,:END:
+
+
+,* Backlog %?
+" :jump-to-captured t)
+          ("p" "New Project File" plain
+           (file org-new-project-file)
+           "* %^{heading}
+%?
+%i
+,** Tasks
+,** Notes
+,** Links
+" :jump-to-captured t)
+          ("t" "New Task" plain
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) TODO %^{Task} %^G
+%?
+%i
+SCHEDULED: <%(org-read-date nil nil \"+1d\")>
+" :prepend t)
+          ("T" "New board task" entry
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) Backlog %?
+
+%i
+" :prepend t)
+          ("j" "Journal entry" plain
+           (function org-journal-find-location)
+           "%(princ levi/capture-star-prefix) %(format-time-string levi/journal-time-format)%^{Title} :note:%^G
+%i
+%?
+"
+           :jump-to-captured t
+           :immediate-finish t)
+          ("s" "Date Select Task" plain
+           (function org-journal-date-location)
+           "%(princ levi/capture-star-prefix) TODO %? %^G
+<%(princ levi/capture-scheduled-date)>
+"
+           :jump-to-captured t)
+          ("D" "Draft Blog" entry
+           (file+olp "~/org/writing.org" "Drafts" "Blogs")
+           "* DRAFT %? %^G
+Entered on %U
+%i
+%a
+" :prepend t :jump-to-captured t :tree-type week)
+          ("d" "Draft Tweet" entry
+           (file+olp "~/org/writing.org" "Drafts" "Tweets")
+           "* DRAFT %? :PROSE:Tweet:%^G
+
+%i
+" :prepend t))))
+#+END_SRC
+
+
+* Publishing & Export (Org)
+** Website Publishing (ox-publish)
+#+BEGIN_SRC emacs-lisp
+(setq org-export-with-section-numbers nil
+      org-export-with-smart-quotes t
+      org-export-with-toc t)
+
+(defvar this-date-format "%b %d, %Y")
+
+(setq org-html-divs '((preamble "header" "top")
+                      (content "main" "content")
+                      (postamble "footer" "postamble"))
+      org-html-container-element "section"
+      org-html-metadata-timestamp-format this-date-format
+      org-html-checkbox-type 'html
+      org-html-html5-fancy t
+      org-html-validation-link t
+      org-html-doctype "html5"
+      org-html-htmlize-output-type 'css
+      org-src-fontify-natively t)
+
+(defvar u/website-html-head
+  "<link rel='icon' type='image/x-icon' href='/images/favicon.ico'/>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<link rel='stylesheet' href='https://code.cdn.mozilla.net/fonts/fira.css'>
+<link rel='stylesheet' href='/css/site.css?v=2' type='text/css'/>
+<link rel='stylesheet' href='/css/custom.css' type='text/css'/>
+<link rel='stylesheet' href='/css/syntax-coloring.css' type='text/css'/>")
+
+(defun u/website-html-preamble (plist)
+  (if (org-export-get-date plist this-date-format)
+      (plist-put plist
+                 :subtitle (format "Published on %s by %s."
+                                   (org-export-get-date plist this-date-format)
+                                   (car (plist-get plist :author)))))
+  (with-temp-buffer
+    (insert-file-contents "../html-templates/preamble.html")
+    (buffer-string)))
+
+(defun u/website-html-postamble (plist)
+  (concat (format
+           (with-temp-buffer
+             (insert-file-contents "../html-templates/postamble.html")
+             (buffer-string))
+           (format-time-string this-date-format (plist-get plist :time))
+           (plist-get plist :creator))))
+
+(defvar site-attachments
+  (regexp-opt '("jpg" "jpeg" "gif" "png" "svg"
+                "ico" "cur" "css" "js" "woff" "html" "pdf"))
+  "File types that are published as static files.")
+
+(defun u/org-sitemap-format-entry (entry style project)
+  (cond ((not (directory-name-p entry))
+         (format "*[[file:%s][%s]]*
+                 ,#+HTML: <p class='pubdate'>by %s on %s.</p>"
+                 entry
+                 (org-publish-find-title entry project)
+                 (car (org-publish-find-property entry :author project))
+                 (format-time-string this-date-format
+                                     (org-publish-find-date entry project))))
+        ((eq style 'tree) (file-name-nondirectory (directory-file-name entry)))
+        (t entry)))
+
+(defun u/org-reveal-publish-to-html (plist filename pub-dir)
+  (let ((org-reveal-root "http://cdn.jsdelivr.net/reveal.js/3.0.0/"))
+    (org-publish-org-to 'reveal filename ".html" plist pub-dir)))
+
+(setq org-publish-project-alist
+      `(("posts"
+         :base-directory "posts"
+         :base-extension "org"
+         :recursive t
+         :publishing-function org-html-publish-to-html
+         :publishing-directory "./public"
+         :exclude ,(regexp-opt '("README.org" "draft" "template"))
+         :auto-sitemap t
+         :sitemap-filename "index.org"
+         :sitemap-title ""
+         :sitemap-format-entry u/org-sitemap-format-entry
+         :sitemap-style list
+         :sitemap-sort-files anti-chronologically
+         :html-link-home "/"
+         :html-link-up "/"
+         :html-head-include-scripts t
+         :html-head-include-default-style nil
+         :html-head ,u/website-html-head
+         :html-preamble u/website-html-preamble
+         :html-postamble u/website-html-postamble)
+        ("about"
+         :base-directory "about"
+         :base-extension "org"
+         :exclude ,(regexp-opt '("README.org" "draft"))
+         :index-filename "index.org"
+         :recursive nil
+         :publishing-function org-html-publish-to-html
+         :publishing-directory "./public/about"
+         :html-link-home "/"
+         :html-link-up "/"
+         :html-head-include-scripts t
+         :html-head-include-default-style nil
+         :html-head ,u/website-html-head
+         :html-preamble u/website-html-preamble
+         :html-postamble u/website-html-postamble)
+        ("photography"
+         :base-directory "photography"
+         :base-extension "org"
+         :exclude ,(regexp-opt '("README.org" "draft"))
+         :index-filename "index.org"
+         :recursive nil
+         :publishing-function org-html-publish-to-html
+         :publishing-directory "./public/photography"
+         :html-link-home "/"
+         :html-link-up "/"
+         :html-head-include-scripts t
+         :html-head-include-default-style nil
+         :html-head ,u/website-html-head
+         :html-preamble u/website-html-preamble
+         :html-postamble u/website-html-postamble)
+        ("social"
+         :base-directory "social"
+         :base-extension "org"
+         :exclude ,(regexp-opt '("README.org" "draft"))
+         :index-filename "index.org"
+         :recursive nil
+         :publishing-function org-html-publish-to-html
+         :publishing-directory "./public/social"
+         :html-link-home "/"
+         :html-link-up "/"
+         :html-head-include-scripts t
+         :html-head-include-default-style nil
+         :html-head ,u/website-html-head
+         :html-preamble u/website-html-preamble
+         :html-postamble u/website-html-postamble)
+        ("css"
+         :base-directory "./css"
+         :base-extension "css"
+         :publishing-directory "./public/css"
+         :publishing-function org-publish-attachment
+         :recursive t)
+        ("images"
+         :base-directory "./images"
+         :base-extension ,site-attachments
+         :publishing-directory "./public/images"
+         :publishing-function org-publish-attachment
+         :recursive t)
+        ("assets"
+         :base-directory "./assets"
+         :base-extension ,site-attachments
+         :publishing-directory "./public/assets"
+         :publishing-function org-publish-attachment
+         :recursive t)
+        ("rss"
+         :base-directory "posts"
+         :base-extension "org"
+         :html-link-home "https://levistrope.com/"
+         :rss-link-home "https://levistrope.com/"
+         :html-link-use-abs-url t
+         :rss-extension "xml"
+         :publishing-directory "./public"
+         :publishing-function org-rss-publish-to-rss
+         :section-number nil
+         :exclude ,".*"
+         :include ("index.org")
+         :table-of-contents nil)
+        ("all" :components ("posts" "about" "photography" "social" "css" "images" "assets" "rss"))))
+#+END_SRC
+
+** Bi-Weekly Docx Export (org-to-docx)
+Export the current org buffer to a styled .docx matching the established
+bi-weekly format. Available in the export dispatcher via =C-c C-e w w=.
+
+Requires =python-docx= installed for =/opt/homebrew/bin/python3=.
+
+#+BEGIN_SRC emacs-lisp
+(defvar u/org-to-docx-script
+  (expand-file-name "~/Initiatives/Operations/Bi-Weekly-Summaries/org-to-docx.py")
+  "Path to the org-to-docx conversion script.")
+
+(defvar u/org-to-docx-python
+  "/opt/homebrew/bin/python3"
+  "Python interpreter with python-docx installed.")
+
+(defun u/org-export-to-biweekly-docx (&optional async subtreep visible-only body-only ext-plist)
+  "Export current org buffer to a styled bi-weekly .docx file.
+The output file is written alongside the org file with a .docx extension."
+  (interactive)
+  (let* ((org-file (buffer-file-name))
+         (docx-file (concat (file-name-sans-extension org-file) ".docx"))
+         (command (format "%s %s %s %s"
+                          (shell-quote-argument u/org-to-docx-python)
+                          (shell-quote-argument u/org-to-docx-script)
+                          (shell-quote-argument org-file)
+                          (shell-quote-argument docx-file))))
+    (unless org-file
+      (user-error "Buffer is not visiting a file"))
+    (save-buffer)
+    (message "Exporting to %s..." (file-name-nondirectory docx-file))
+    (let ((output (shell-command-to-string command)))
+      (if (file-exists-p docx-file)
+          (message "Exported: %s" docx-file)
+        (user-error "Export failed: %s" output)))
+    docx-file))
+
+(defun u/org-export-to-biweekly-docx-and-open (&optional async subtreep visible-only body-only ext-plist)
+  "Export to bi-weekly .docx and open it."
+  (interactive)
+  (let ((docx-file (u/org-export-to-biweekly-docx)))
+    (org-open-file docx-file)))
+
+(org-export-define-backend 'biweekly-docx
+  '()
+  :menu-entry
+  '(?w "Export to Bi-Weekly Docx"
+       ((?w "As .docx file" u/org-export-to-biweekly-docx)
+        (?o "As .docx and open" u/org-export-to-biweekly-docx-and-open))))
+#+END_SRC

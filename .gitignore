@@ -1,0 +1,10 @@
+.aider*
+.cecli*
+/.claude/
+
+# Local backup files
+config.el.backup
+
+# Tangled output and customize-saved settings (regenerated locally)
+config.el
+custom.el
