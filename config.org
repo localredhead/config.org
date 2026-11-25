@@ -1,6 +1,11 @@
 #+TITLE: Emacs Configuration
 #+PROPERTY: header-args:emacs-lisp :tangle config.el
 
+* Header
+#+BEGIN_SRC emacs-lisp
+;;; config.el -*- lexical-binding: t; -*-
+#+END_SRC
+
 * Setup & Environment
 ** User & Secrets
 #+BEGIN_SRC emacs-lisp
@@ -105,8 +110,8 @@ If `DEVICE-NAME' is provided, it will be used instead of prompting the user."
 ** Theme & UI
 #+BEGIN_SRC emacs-lisp
 ;; (setq doom-theme 'chocolate)
-;; (setq doom-theme 'doom-outrun-electric)
-(setq doom-theme 'doom-feather-dark)
+(setq doom-theme 'doom-outrun-electric)
+;; (setq doom-theme 'doom-feather-dark)
 (setq display-line-numbers-type t)
 #+END_SRC
 
@@ -157,7 +162,10 @@ buffer currently has focus.
 (set-face-attribute 'cursor nil :background "#ff6b6b")
 
 ;; Stop cursor blinking in inactive windows
-(defun my/update-cursor-blink ()
+(defun my/update-cursor-blink (&optional _frame-or-window)
+  "Disable cursor blink in the minibuffer, enable it elsewhere.
+`window-selection-change-functions' passes the frame/window that
+changed; we ignore it but must accept it."
   (if (eq (selected-window) (minibuffer-window))
       (when blink-cursor-mode (blink-cursor-mode -1))
     (unless blink-cursor-mode (blink-cursor-mode 1))))
@@ -177,17 +185,20 @@ buffer currently has focus.
 ;; vterm – give it a mode‑line that follows our active‑window styling
 ;; -------------------------------------------------------------------
 (defun my/vterm-mode-line ()
-  "Install a simple mode‑line for `vterm-mode` that respects the
-active‑window faces defined earlier."
+  "Install a simple mode-line for `vterm-mode' that respects the
+active-window faces defined earlier.  The recording indicator from
+meeting-capture is included on the left so it stays visible in vterm
+buffers (where doom-modeline isn't used)."
   (setq mode-line-format
-        ;; Show the buffer name; you can customise this string.
-        (list " "                     ; leading space
-              '(:eval (propertize (format " %s" (buffer-name))
-                                 'face (if (eq (selected-window)
-                                              (get-buffer-window (current-buffer)))
-                                           'mode-line
-                                         'mode-line-inactive)))
-              " ")))                 ; trailing space
+        (list
+         '(:eval meeting-capture--mode-line-string)   ; 🔴REC MM:SS while recording
+         " "                     ; leading space
+         '(:eval (propertize (format " %s" (buffer-name))
+                            'face (if (eq (selected-window)
+                                         (get-buffer-window (current-buffer)))
+                                      'mode-line
+                                    'mode-line-inactive)))
+         " ")))                 ; trailing space
 
 ;; Install the mode‑line when a vterm buffer is created.
 (add-hook 'vterm-mode-hook #'my/vterm-mode-line)
@@ -201,11 +212,56 @@ active‑window faces defined earlier."
               (force-mode-line-update t))))
 
 ;; vterm keybindings: C-n/C-p as down/up arrows (for pi and other REPLs)
+;; Note: vterm-send takes a `kbd' description, not raw bytes - "\e[A" would be
+;; mangled into a kitty-protocol C-M-[ sequence.
 (with-eval-after-load 'vterm
   (define-key vterm-mode-map (kbd "C-p")
-    (lambda () (interactive) (vterm-send "\e[A")))  ; Up arrow
+    (lambda () (interactive) (vterm-send "<up>")))
   (define-key vterm-mode-map (kbd "C-n")
-    (lambda () (interactive) (vterm-send "\e[B"))))  ; Down arrow
+    (lambda () (interactive) (vterm-send "<down>"))))
+
+;; pixel-scroll-precision-mode binds <prior>/<next>, and minor-mode maps
+;; outrank vterm-mode-map, so fn+Up/fn+Down never reach the terminal (and
+;; thus never reach a full-screen TUI like pi). Nil the mode buffer-locally
+;; so its keymap is skipped in vterm buffers only.
+(add-hook 'vterm-mode-hook
+          (lambda () (setq-local pixel-scroll-precision-mode nil)))
+
+;; vterm implements no mouse reporting, so the wheel can't reach a full-screen
+;; TUI. Send pi's scroll keys instead - but only when a child program (pi, less,
+;; htop) actually owns the pty; at a bare shell prompt the wheel keeps native
+;; Emacs scrolling. `process-running-child-p' returns that child's pid, or nil
+;; when the shell itself is in the foreground.
+;; One line per event, because a trackpad flick fires 30+ wheel events; the
+;; keys are shift+up/shift+down, bound to tui.altScreen.lineUp/lineDown in
+;; ~/.pi/agent/keybindings.json. vterm-send-key is the only call that emits a
+;; modified arrow correctly (vterm-send "<S-up>" sends nothing).
+;; Trackpad wheel events carry a pixel delta in (nth 4 event); converting it to
+;; lines keeps flick momentum instead of crawling one line per event. Capped so
+;; a hard flick can't flood the pty.
+(defun my/vterm--wheel-lines (event)
+  "Number of lines EVENT should scroll, from its pixel delta when present."
+  (let* ((delta (and (consp event) (nth 4 event)))
+         (dy (and (consp delta) (numberp (cdr delta)) (abs (cdr delta)))))
+    (max 1 (min 12 (if dy
+                       (round dy (frame-char-height))
+                     3)))))
+
+(defun my/vterm-wheel (key)
+  "Send shift+KEY to the terminal in a full-screen TUI, else scroll Emacs."
+  (if (and (process-live-p vterm--process)
+           (ignore-errors (process-running-child-p vterm--process)))
+      (dotimes (_ (my/vterm--wheel-lines last-input-event))
+        (vterm-send-key key t))
+    (mwheel-scroll last-command-event)))
+
+(with-eval-after-load 'vterm
+  (dolist (ev '([wheel-up] [double-wheel-up] [triple-wheel-up] [mouse-4]))
+    (define-key vterm-mode-map ev
+      (lambda () (interactive) (my/vterm-wheel "<up>"))))
+  (dolist (ev '([wheel-down] [double-wheel-down] [triple-wheel-down] [mouse-5]))
+    (define-key vterm-mode-map ev
+      (lambda () (interactive) (my/vterm-wheel "<down>")))))
 
 ;; Treemacs: Always subdued
 (with-eval-after-load 'treemacs
@@ -384,11 +440,29 @@ take several minutes to transcribe depending on hardware."
 This is a list of strings appended after the built-in arguments."
   :type '(repeat string))
 
+(defcustom meeting-capture-silence-timeout 60
+  "Seconds of continuous silence before prompting to stop recording.
+The silencedetect filter fires after this many seconds with no audio
+above `meeting-capture-silence-noise-floor'."
+  :type 'integer
+  :group 'meeting-capture)
+
+(defcustom meeting-capture-silence-noise-floor -35
+  "dB level below which audio is considered silent for inactivity detection."
+  :type 'integer
+  :group 'meeting-capture)
+
 (defcustom meeting-capture-mode-line-format
-  '(meeting-capture--mode-line-string)
+  '(:eval meeting-capture--mode-line-string)
   "Mode line construct for meeting-capture status."
   :type 'sexp
   :risky t)
+
+;; `defcustom' only sets the *default* value; if the variable is already
+;; bound (e.g. from a prior reload of this config) the new value is
+;; ignored.  Force it on every load so config-org changes here actually
+;; take effect without restarting Emacs.
+(setq meeting-capture-mode-line-format '(:eval meeting-capture--mode-line-string))
 
 (defvar meeting-capture--current-session nil
   "The currently-active session, or nil.")
@@ -410,6 +484,7 @@ This is a list of strings appended after the built-in arguments."
   id dir mic-device system-device wav-path
   started-at ended-at ffmpeg-process
   org-id org-file
+  silence-log
   (state 'idle)
   transcript-path)
 
@@ -434,19 +509,27 @@ This is a list of strings appended after the built-in arguments."
     (goto-char (point-min))
     (read (current-buffer))))
 
-(defun meeting-capture-recorder--ffmpeg-args (mic-idx sys-idx wav-path)
+(defun meeting-capture-recorder--ffmpeg-args (mic-idx sys-idx wav-path silence-log)
   "Build the ffmpeg arg list for recording MIC-IDX + SYS-IDX into WAV-PATH.
-Output is stereo, 16 kHz, 16-bit PCM (whisper.cpp's native format).
-Left channel is the microphone, right channel is the system audio."
+Output is stereo, 44.1 kHz, 16-bit PCM (full-bandwidth for playback).
+whisper-cli resamples to 16 kHz internally for transcription.
+Left channel is the microphone, right channel is the system audio.
+SILENCE-LOG receives ametadata output from the silencedetect filter so
+the inactivity guard can detect when the call has gone quiet."
   (list "-y" "-hide_banner" "-loglevel" "warning"
         "-f" "avfoundation" "-i" (format ":%d" mic-idx)
         "-f" "avfoundation" "-i" (format ":%d" sys-idx)
         "-filter_complex"
         (concat "[0:a]pan=mono|c0=c0[L];"
-                "[1:a]pan=mono|c0=c0+c1[R];"
-                "[L][R]amerge=inputs=2[a]")
-        "-map" "[a]" "-ac" "2" "-ar" "16000" "-sample_fmt" "s16"
-        wav-path))
+                "[1:a]pan=mono|c0=0.5*c0+0.5*c1[R];"
+                "[L][R]amerge=inputs=2[merged];"
+                "[merged]asplit=2[wav_out][monitor];"
+                (format "[monitor]silencedetect=noise=%ddB:duration=%d,"
+                        meeting-capture-silence-noise-floor
+                        meeting-capture-silence-timeout)
+                (format "ametadata=mode=print:file=%s[sd_out]" silence-log))
+        "-map" "[wav_out]" "-ac" "2" "-ar" "44100" "-sample_fmt" "s16" wav-path
+        "-map" "[sd_out]" "-f" "null" "-"))
 
 (defun meeting-capture-recorder--update-mode-line (text)
   "Set global mode-line TEXT for recorder status."
@@ -468,7 +551,91 @@ Left channel is the microphone, right channel is the system audio."
             (if (zerop (process-exit-status process)) 'recorded 'failed))
       (meeting-capture-recorder--persist session)
       (meeting-capture-recorder--update-mode-line "")
+      (meeting-capture--stop-tick-timer)
+      (meeting-capture--stop-silence-timer)
       (run-hook-with-args 'meeting-capture-recorder-finished-hook session)))))
+
+(defvar meeting-capture--tick-timer nil
+  "Repeating timer that refreshes the recording mode-line indicator.")
+
+(defvar meeting-capture--silence-timer nil
+  "Repeating timer that checks the silence log for inactivity.")
+
+(defun meeting-capture--silence-active-p (log-path)
+  "Return non-nil if LOG-PATH shows silence started but not yet ended.
+Counts lavfi.silence_start vs lavfi.silence_end lines; if starts > ends
+the call is currently in a silence interval that has exceeded
+`meeting-capture-silence-timeout' seconds."
+  (when (file-exists-p log-path)
+    (with-temp-buffer
+      (insert-file-contents log-path)
+      (let ((starts 0) (ends 0))
+        (goto-char (point-min))
+        (while (re-search-forward "lavfi\\.silence_start=" nil t)
+          (cl-incf starts))
+        (goto-char (point-min))
+        (while (re-search-forward "lavfi\\.silence_end=" nil t)
+          (cl-incf ends))
+        (> starts ends)))))
+
+(defun meeting-capture--silence-check ()
+  "Prompt to stop recording when the call has been silent too long.
+Runs on `meeting-capture--silence-timer' every 30 seconds."
+  (when-let* ((session meeting-capture--current-session)
+              ((eq (meeting-capture-session-state session) 'recording))
+              (log (meeting-capture-session-silence-log session))
+              ((meeting-capture--silence-active-p log)))
+    ;; Disarm before prompting so we don't stack multiple dialogs.
+    (meeting-capture--stop-silence-timer)
+    (when (yes-or-no-p
+           (format "No audio for %ds — stop recording? "
+                   meeting-capture-silence-timeout))
+      (meeting-capture-stop))))
+
+(defun meeting-capture--start-silence-timer ()
+  "Start the inactivity-check timer if not already running."
+  (unless (timerp meeting-capture--silence-timer)
+    (setq meeting-capture--silence-timer
+          (run-with-timer 30 30 #'meeting-capture--silence-check))))
+
+(defun meeting-capture--stop-silence-timer ()
+  "Cancel the inactivity-check timer."
+  (when (timerp meeting-capture--silence-timer)
+    (cancel-timer meeting-capture--silence-timer))
+  (setq meeting-capture--silence-timer nil))
+
+(defun meeting-capture--format-elapsed (start-time)
+  "Return elapsed time since START-TIME formatted as MM:SS or H:MM:SS."
+  (let* ((secs (truncate (float-time (time-subtract (current-time) start-time))))
+         (h (/ secs 3600))
+         (m (/ (mod secs 3600) 60))
+         (s (mod secs 60)))
+    (if (zerop h)
+        (format "%02d:%02d" m s)
+      (format "%d:%02d:%02d" h m s))))
+
+(defun meeting-capture--tick ()
+  "Refresh the mode-line indicator with the current recording elapsed time."
+  (let ((session meeting-capture--current-session))
+    (if (and session (eq (meeting-capture-session-state session) 'recording))
+        (meeting-capture-recorder--update-mode-line
+         (format "🔴REC %s"
+                 (meeting-capture--format-elapsed
+                  (meeting-capture-session-started-at session))))
+      ;; Defensive: if state is no longer 'recording, stop ticking.
+      (meeting-capture--stop-tick-timer))))
+
+(defun meeting-capture--start-tick-timer ()
+  "Start the per-second tick timer if not already running."
+  (unless (timerp meeting-capture--tick-timer)
+    (setq meeting-capture--tick-timer
+          (run-with-timer 0 1 #'meeting-capture--tick))))
+
+(defun meeting-capture--stop-tick-timer ()
+  "Cancel the per-second tick timer if running."
+  (when (timerp meeting-capture--tick-timer)
+    (cancel-timer meeting-capture--tick-timer))
+  (setq meeting-capture--tick-timer nil))
 
 (defun meeting-capture-recorder-start (mic-idx sys-idx)
   "Start a new recording of AVFoundation devices MIC-IDX and SYS-IDX.
@@ -480,12 +647,14 @@ already active."
          (short-id (substring id 0 12))
          (dir (expand-file-name short-id meeting-capture-directory))
          (wav (expand-file-name "audio.wav" dir))
+         (silence-log (expand-file-name "silence.log" dir))
          (session (meeting-capture-recorder--make-session
                    :id short-id
                    :dir dir
                    :mic-device mic-idx
                    :system-device sys-idx
                    :wav-path wav
+                   :silence-log silence-log
                    :started-at (current-time)
                    :state 'recording)))
     (make-directory dir t)
@@ -495,13 +664,15 @@ already active."
                  :buffer (format " *meeting-capture-ffmpeg-%s*" short-id)
                  :command (cons meeting-capture-ffmpeg-executable
                                 (meeting-capture-recorder--ffmpeg-args
-                                 mic-idx sys-idx wav))
+                                 mic-idx sys-idx wav silence-log))
                  :noquery t
                  :sentinel #'meeting-capture-recorder--sentinel)))
       (process-put proc 'meeting-capture-session session)
       (setf (meeting-capture-session-ffmpeg-process session) proc)
       (setq meeting-capture--current-session session)
       (meeting-capture-recorder--update-mode-line "🔴REC")
+      (meeting-capture--start-tick-timer)
+      (meeting-capture--start-silence-timer)
       session)))
 
 (defun meeting-capture-recorder-stop ()
@@ -648,10 +819,21 @@ Includes flags to suppress hallucination on silent segments."
          "-f" wav-path
          "-oj"
          "-of" (file-name-sans-extension wav-path)
-         "--entropy-thold" "2.0"
-         "--no-speech-thold" "0.8"
-         "--logprob-thold" "-0.5"
-         "--suppress-nst")
+         "--entropy-thold" "2.4"
+         "--no-speech-thold" "0.6"
+         "--logprob-thold" "-1.0"
+         "--suppress-nst"
+         "--max-context" "0"       ; don't feed prior segment text back in -- prevents repetition loops
+         "--temperature" "0.0"
+         "--temperature-inc" "0.2" ; fallback temps when decoding gets stuck
+         "--beam-size" "5"
+         "--best-of" "5"
+         "--vad"                   ; drop silent regions before decoding
+         "--vad-model" (expand-file-name "~/.cache/whisper/ggml-silero-v5.1.2.bin")
+         "--vad-threshold" "0.6"   ; stricter speech-detection threshold (default 0.5)
+         "--vad-min-silence-duration-ms" "300" ; require 300ms silence to split (default 100)
+         "--max-len" "60"          ; cap segment length so a phrase isn't absorbed into a giant chunk
+         "--split-on-word")        ; split at word boundaries, not mid-word
    meeting-capture-whisper-extra-args))
 
 (defun meeting-capture-transcribe--parse-json (json-string)
@@ -669,16 +851,78 @@ Each segment is (:from MS :to MS :text STRING)."
                :text (string-trim (alist-get 'text seg)))))
      items)))
 
+(defcustom meeting-capture-dedup-window-ms 4000
+  "Time window in ms to look for cross-speaker duplicate segments.
+Segments from opposite speakers whose :from timestamps are within
+this window *and* whose text is sufficiently similar are collapsed
+into a single entry.  The segment with the longer text is kept."
+  :type 'integer
+  :group 'meeting-capture)
+
+(defcustom meeting-capture-dedup-similarity-threshold 0.45
+  "Jaccard word-overlap ratio above which two segments are considered
+duplicates.  Range 0.0-1.0; lower = more aggressive deduplication."
+  :type 'float
+  :group 'meeting-capture)
+
+(defun meeting-capture-transcribe--word-similarity (a b)
+  "Return Jaccard word-overlap similarity (0.0-1.0) between strings A and B."
+  (let* ((words-a (delete-dups (split-string (downcase a) "\\W+" t)))
+         (words-b (delete-dups (split-string (downcase b) "\\W+" t)))
+         (inter   (seq-intersection words-a words-b))
+         (union   (seq-union words-a words-b)))
+    (if (null union) 0.0
+      (/ (float (length inter)) (length union)))))
+
+(defun meeting-capture-transcribe--deduplicate (segments)
+  "Remove cross-speaker near-duplicates from a sorted SEGMENTS list.
+For each segment, scan backward through already-kept segments for one
+from the *other* speaker whose :from is within
+`meeting-capture-dedup-window-ms'.  If their Jaccard word similarity
+exceeds `meeting-capture-dedup-similarity-threshold', the shorter
+segment is dropped (or the current one is skipped)."
+  (let ((kept '()))
+    (dolist (seg segments)
+      (let* ((t0    (plist-get seg :from))
+             (spk   (plist-get seg :speaker))
+             (txt   (plist-get seg :text))
+             (rival (seq-find
+                     (lambda (k)
+                       (and (not (equal (plist-get k :speaker) spk))
+                            (<= (abs (- t0 (plist-get k :from)))
+                                meeting-capture-dedup-window-ms)))
+                     kept)))
+        (cond
+         ;; no nearby rival - keep unconditionally
+         ((null rival)
+          (push seg kept))
+         ;; rival found but texts are dissimilar - keep both
+         ((< (meeting-capture-transcribe--word-similarity
+              txt (plist-get rival :text))
+             meeting-capture-dedup-similarity-threshold)
+          (push seg kept))
+         ;; duplicate: keep whichever has the longer text
+         ((> (length txt) (length (plist-get rival :text)))
+          (setq kept (delq rival kept))
+          (push seg kept))
+         ;; else: rival is longer or equal - skip this one
+         )))
+    (nreverse kept)))
+
 (defun meeting-capture-transcribe--merge (me-segments them-segments)
   "Merge ME-SEGMENTS and THEM-SEGMENTS into one list sorted by :from.
-Each output segment gets a :speaker of \"Me\" or \"Them\"."
-  (let ((tagged
-         (append
-          (mapcar (lambda (s) (plist-put (copy-sequence s) :speaker "Me"))
-                  me-segments)
-          (mapcar (lambda (s) (plist-put (copy-sequence s) :speaker "Them"))
-                  them-segments))))
-    (sort tagged (lambda (a b) (< (plist-get a :from) (plist-get b :from))))))
+Each output segment gets a :speaker of \"Me\" or \"Them\".
+Near-duplicate segments from opposite speakers (caused by conference
+audio bleed-through into the system/BlackHole channel) are collapsed
+by `meeting-capture-transcribe--deduplicate'."
+  (let* ((tagged
+          (append
+           (mapcar (lambda (s) (plist-put (copy-sequence s) :speaker "Me"))
+                   me-segments)
+           (mapcar (lambda (s) (plist-put (copy-sequence s) :speaker "Them"))
+                   them-segments)))
+         (sorted (sort tagged (lambda (a b) (< (plist-get a :from) (plist-get b :from))))))
+    (meeting-capture-transcribe--deduplicate sorted)))
 
 (defun meeting-capture-transcribe--format-ms (ms)
   "Format MS milliseconds as MM:SS."
@@ -736,29 +980,30 @@ Try increasing `meeting-capture-whisper-timeout' or using a smaller model."
               (or meeting-capture-whisper-timeout 0))
     err))
 
+(defun meeting-capture-transcribe--default-filename (_session)
+  "Return the default transcript filename, ignoring SESSION.
+We always use `transcript.txt' inside the per-session directory: the
+session id is already part of the directory name, so the file itself
+doesn't need to encode a date or id.  Keeping the name stable also makes
+the predicted link in the capture template trivially correct."
+  "transcript.txt")
+
 (defun meeting-capture-transcribe--determine-path (session)
-  "Determine the final transcript path based on user preferences."
-  (cond
-   (meeting-capture-prompt-for-location
-    (read-file-name "Save transcript to: "
-                    (or meeting-capture-transcript-directory
-                        (meeting-capture-session-dir session))
-                    nil nil
-                    (format "meeting-%s.txt"
-                            (format-time-string "%Y-%m-%d-%H%M"
-                                                (meeting-capture-session-started-at session)))))
-   (meeting-capture-transcript-directory
-    (let ((dir meeting-capture-transcript-directory))
-      (unless (file-directory-p dir)
-        (make-directory dir t))
-      (expand-file-name
-       (format "meeting-%s.txt"
-               (format-time-string "%Y-%m-%d-%H%M"
-                                   (meeting-capture-session-started-at session)))
-       dir)))
-   (t
-    (expand-file-name "transcript.txt"
-                      (meeting-capture-session-dir session)))))
+  "Determine the final transcript path.
+Defaults to the session's own directory so the transcript lives
+alongside its audio.  When `meeting-capture-prompt-for-location'
+is non-nil, prompt the user (with the session dir + default name
+pre-filled).  As an override, set `meeting-capture-transcript-directory'
+to force a single flat output directory."
+  (let* ((session-dir (meeting-capture-session-dir session))
+         (filename    (meeting-capture-transcribe--default-filename session))
+         (default-dir (or meeting-capture-transcript-directory session-dir)))
+    (if meeting-capture-prompt-for-location
+        (read-file-name "Save transcript to: " session-dir nil nil filename)
+      (progn
+        (unless (file-directory-p default-dir)
+          (make-directory default-dir t))
+        (expand-file-name filename default-dir)))))
 
 (defun meeting-capture-transcribe--save-to-final-location (content path)
   "Save CONTENT to PATH, creating parent directory if needed."
@@ -798,8 +1043,12 @@ run inside sentinels."
                 (final-path (meeting-capture-transcribe--determine-path session))
                 (session-path (expand-file-name "transcript.txt"
                                                 (meeting-capture-session-dir session))))
-           (with-temp-file session-path (insert formatted))
            (meeting-capture-transcribe--save-to-final-location formatted final-path)
+           ;; Also keep a session-relative copy named transcript.txt, but only
+           ;; if final-path isn't already that same file (avoids duplicate output).
+           (unless (and (file-exists-p final-path)
+                        (file-equal-p final-path session-path))
+             (with-temp-file session-path (insert formatted)))
            (setf (meeting-capture-session-transcript-path session) final-path
                  (meeting-capture-session-state session) 'done)
            (meeting-capture-recorder--persist session)
@@ -869,8 +1118,56 @@ Refuses to run if the session state is `failed' (e.g. ffmpeg was killed)."
        (lambda (err)
          (meeting-capture-transcribe--fail session "split" err))))))
 
+(defun meeting-capture--prompt-and-transcribe (session)
+  "After a recording finishes, ask the user whether to transcribe it.
+(y)es uses the configured transcript directory; (d)ifferent prompts
+for a save location; (n)o leaves the audio in place for later.
+Deferred via `run-with-timer' so the prompt runs outside the
+process-sentinel context."
+  (run-with-timer
+   0 nil
+   (lambda ()
+     (let* ((dir (meeting-capture-session-dir session))
+            (choice (read-char-choice
+                     (format "Recording saved to %s. Transcribe? (y/n/d=different folder) " dir)
+                     '(?y ?Y ?n ?N ?d ?D))))
+       (pcase choice
+         ((or ?y ?Y)
+          (let ((meeting-capture-prompt-for-location nil))
+            (meeting-capture-transcribe-session session)))
+         ((or ?d ?D)
+          (let ((meeting-capture-prompt-for-location t))
+            (meeting-capture-transcribe-session session)))
+         (_
+          (message "meeting-capture: skipped transcription. Recording at %s" dir)))))))
+
 (add-hook 'meeting-capture-recorder-finished-hook
-          #'meeting-capture-transcribe-session)
+          #'meeting-capture--prompt-and-transcribe)
+
+;; Defensive cleanup: earlier revisions of this config attached
+;; `meeting-capture-transcribe-session' directly to the recorder finished
+;; hook.  Reloading the config doesn't remove old entries automatically,
+;; so strip it explicitly to keep the hook idempotent across reloads.
+(remove-hook 'meeting-capture-recorder-finished-hook
+             #'meeting-capture-transcribe-session)
+
+(defun meeting-capture-transcribe-recording (dir &optional prompt-location)
+  "Run the transcription pipeline on an existing recording session DIR.
+DIR must contain a `session.el' file (created by a prior recording).
+With prefix arg, or non-nil PROMPT-LOCATION, ask where to save the
+transcript instead of using `meeting-capture-transcript-directory'.
+Useful for recovering recordings whose live transcription failed,
+or for transcribing imported sessions after the fact."
+  (interactive (list (read-directory-name "Session dir: "
+                                          meeting-capture-directory)
+                     current-prefix-arg))
+  (let ((session (meeting-capture-recorder--load dir)))
+    ;; Reset any prior failed/transcribing state so transcribe-session proceeds.
+    (setf (meeting-capture-session-state session) 'recorded)
+    (meeting-capture-recorder--persist session)
+    (let ((meeting-capture-prompt-for-location
+           (or prompt-location meeting-capture-prompt-for-location)))
+      (meeting-capture-transcribe-session session))))
 #+END_SRC
 
 *** Org-capture integration
@@ -952,15 +1249,16 @@ Interactively, prompt for FILE and use current capture settings."
       (message "meeting-capture: recording started for %s" target-file))))
 
 (defun meeting-capture-org--capture-finalize ()
-  "Finalize hook: create entry and bind session to it.
-At finalize time we are in the target buffer, so `buffer-file-name'
-is authoritative (the hook-time value may be wrong for `function' targets)."
+  "Finalize hook: stamp an org-id on the captured entry and bind the session
+to it.  At finalize time we are in the target buffer, so `buffer-file-name'
+is authoritative (the hook-time value may be wrong for `function' targets).
+The placeholder text is already inserted by the capture template body, so we
+do NOT add another one here -- doing so would leave a leftover placeholder
+after the transcript-replacement step runs (it only replaces the first match)."
   (when meeting-capture--active-session
     (let* ((session meeting-capture--active-session)
            (file (or (buffer-file-name) meeting-capture--capture-file))
            (id (org-id-get-create)))
-      (save-excursion
-        (insert "\n" meeting-capture-org-placeholder "\n"))
       (setf (meeting-capture-session-org-id session) id
             (meeting-capture-session-org-file session) file)
       (meeting-capture-recorder--persist session)
@@ -995,11 +1293,81 @@ Use before triggering `org-capture' to begin recording early."
   (interactive)
   (meeting-capture-org-start))
 
+(defun meeting-capture-org--predicted-transcript-path (session)
+  "Return the path SESSION's transcript will land at, for prepopulating a
+link in the org-capture template before transcription has run.
+We target `<session-dir>/transcript.txt' -- a stable, predictable name
+that the merge step always writes (regardless of where the date-stamped
+\"final\" copy lands), so the link is correct without depending on
+`meeting-capture-transcript-directory' or the prompt-for-location flow."
+  (expand-file-name "transcript.txt"
+                    (meeting-capture-session-dir session)))
+
+(defun meeting-capture-org-audio-link ()
+  "Return an org file: link to the active session's audio file.
+Returns an empty string when no session is active so it is safe to call
+from a `%(...)' org-capture template expansion regardless of context."
+  (let ((session meeting-capture--active-session))
+    (if (not session)
+        ""
+      (let ((path (meeting-capture-session-wav-path session)))
+        (format "[[file:%s][🎙 Recording (%s)]]"
+                path (file-name-nondirectory path))))))
+
+(defun meeting-capture-org-transcript-link ()
+  "Return an org file: link to the active session's predicted transcript path.
+The transcript file does not yet exist when the capture template is filled
+in -- the link becomes live once whisper finishes.  Assumes the default
+save location is accepted; if `meeting-capture-prompt-for-location' is non-nil
+and you pick a different path, this link will be wrong.
+Returns an empty string when no session is active."
+  (let ((session meeting-capture--active-session))
+    (if (not session)
+        ""
+      (let ((path (meeting-capture-org--predicted-transcript-path session)))
+        (format "[[file:%s][📝 Transcript (%s)]]"
+                path (file-name-nondirectory path))))))
+
 (defun meeting-capture-org-setup ()
   "Install the org-capture and transcription hooks."
   (add-hook 'org-capture-before-finalize-hook #'meeting-capture-org--capture-finalize)
   (add-hook 'meeting-capture-transcribe-finished-hook
             #'meeting-capture-org--on-transcribed))
+#+END_SRC
+
+*** Active-recording safeguards
+Visual + interactive guards so a forgotten recording can't silently die
+with Emacs.
+#+BEGIN_SRC emacs-lisp
+;; --- Frame title prefix while recording -------------------------------------
+(defun meeting-capture--frame-title-prefix ()
+  "Return \"[REC] \" when a recording is active, else empty string.
+Used in `frame-title-format' so the OS window title (and Cmd-Tab
+label) makes an active session unmistakable."
+  (if meeting-capture--current-session "[REC] " ""))
+
+(let ((entry '(:eval (meeting-capture--frame-title-prefix))))
+  (cond
+   ;; Already installed -> nothing to do.
+   ((and (listp frame-title-format)
+         (member entry frame-title-format)))
+   ;; List form -> prepend.
+   ((listp frame-title-format)
+    (setq frame-title-format (cons entry frame-title-format)))
+   ;; Atom (string/symbol) form -> wrap in a list.
+   (t
+    (setq frame-title-format (list entry frame-title-format)))))
+
+;; --- Confirm before quitting Emacs while recording --------------------------
+(defun meeting-capture--confirm-quit ()
+  "Ask the user to confirm killing Emacs if a recording is active.
+Returns non-nil to permit the quit, nil to abort it."
+  (or (null meeting-capture--current-session)
+      (yes-or-no-p
+       (format "A meeting-capture recording is active (session %s) — really quit? "
+               (meeting-capture-session-id meeting-capture--current-session)))))
+
+(add-hook 'kill-emacs-query-functions #'meeting-capture--confirm-quit)
 #+END_SRC
 
 *** My configuration
@@ -1010,9 +1378,15 @@ Use before triggering `org-capture' to begin recording early."
 (setq meeting-capture-whisper-model
       (expand-file-name "~/.cache/whisper/ggml-large-v3-turbo.bin"))
 
-;; Transcript handling: prompt for save location and copy to clipboard
-(setq meeting-capture-directory "~/Initiatives/transcripts")
-(setq meeting-capture-prompt-for-location t)
+;; Transcript handling: keep transcripts inside each session directory
+;; alongside the audio (one folder per meeting).  The merge step always
+;; writes <session-dir>/transcript.txt; that's the file we link to from the
+;; capture template.  meeting-capture-transcript-directory is left nil so
+;; the date-stamped "final" copy lands in the session dir too (no duplication
+;; between a flat root and the session folder).
+(setq meeting-capture-directory "~/Initiatives/Resources/meeting-notes/transcripts")
+(setq meeting-capture-transcript-directory nil)
+(setq meeting-capture-prompt-for-location nil)
 (setq meeting-capture-copy-to-clipboard t)
 (setq meeting-capture-open-transcript-after t)
 
@@ -1059,6 +1433,12 @@ Use before triggering `org-capture' to begin recording early."
 (use-package! restclient
   :config
   (setq restclient-enable-eval t))
+
+;; dbt-mode: loaded lazily here because autoload generation is disabled in
+;; packages.el (its ;;;###autoload'd polymode macros break early autoload
+;; loading). Requiring dbt-mode pulls in polymode/jinja2-mode correctly.
+(use-package! dbt-mode
+  :mode ("/\\(dbt\\|queries\\|macros\\|dbt_modules\\)/.*\\.sql\\'" . dbt-mode))
 
 #+END_SRC
 
@@ -1187,6 +1567,34 @@ Use before triggering `org-capture' to begin recording early."
 
 * Org Mode
 ** Core Settings & Behavior
+*** Agenda files (recursive ~/Initiatives scan)
+
+The agenda is built from *every* =.org= file under =~/Initiatives=
+(=org-directory=), matched against =org-agenda-file-regexp=, rather than a
+single hardcoded =agenda.org=. So a TODO created in any file anywhere in that
+tree automatically shows up in the agenda.
+
+Because Org calls the =org-agenda-files= function many times per agenda build,
+the recursive directory walk is cached: =levi/refresh-org-agenda-files= only
+re-scans if at least =levi/agenda-files-cache-ttl= seconds (default =1.0=) have
+elapsed since the last scan. It is wired in as =:before= advice on
+=org-agenda-files=, which is the single accessor Org uses, so every agenda
+entry point (agenda, todo list, refile, capture) stays current without a
+config reload.
+
+*Tuning if the agenda loads slowly:*
+- Increase the cache window so back-to-back views reuse the scan (trades
+  freshness for speed): =(setq levi/agenda-files-cache-ttl 30.0)=. New files
+  then appear within that many seconds (or immediately after a reload).
+- Exclude heavy subfolders (=assets/=, =journals/=, ...) from the scan by
+  wrapping the =directory-files-recursively= call in =cl-remove-if=, e.g.
+  filtering paths matching ="/\\(assets\\|journals\\)/"=.
+- Diagnose the real cost with
+  =(benchmark-run 1 (directory-files-recursively org-directory org-agenda-file-regexp))=
+  and =(length (directory-files-recursively org-directory org-agenda-file-regexp))=.
+  A small time with a large count means Org parsing (not the scan) is the
+  bottleneck, so excluding folders helps most.
+
 #+BEGIN_SRC emacs-lisp
 (after! org
   (setq org-directory "~/Initiatives"
@@ -1222,8 +1630,33 @@ Use before triggering `org-capture' to begin recording early."
   (defvar levi/agenda-file (expand-file-name "agenda.org" org-directory))
   (defvar levi/journal-time-format "%R ")
   (require 'org-datetree)
-  (setq org-agenda-files (list levi/agenda-file)
-        org-default-notes-file levi/agenda-file)
+  ;; Build the agenda from every .org file under ~/Initiatives (recursively),
+  ;; so TODOs anywhere in that folder feed the agenda. Recomputed on every
+  ;; agenda build via advice below, so newly-created files show up without a
+  ;; reload. Matches against the existing `org-agenda-file-regexp'.
+  ;;
+  ;; The `org-agenda-files' function is called many times per agenda build, so
+  ;; we cache the recursive scan and only re-run it if at least
+  ;; `levi/agenda-files-cache-ttl' seconds have elapsed. This keeps the agenda
+  ;; fresh between builds while avoiding dozens of redundant directory walks
+  ;; within a single build.
+  (defvar levi/agenda-files-cache-ttl 1.0
+    "Minimum seconds between recursive rescans of `org-directory'.")
+  (defvar levi/agenda-files-last-scan 0
+    "`float-time' of the last recursive agenda-files scan.")
+  (defun levi/refresh-org-agenda-files (&rest _)
+    "Rescan `org-directory' recursively and refresh `org-agenda-files'.
+Throttled by `levi/agenda-files-cache-ttl' to avoid redundant scans."
+    (let ((now (float-time)))
+      (when (> (- now levi/agenda-files-last-scan) levi/agenda-files-cache-ttl)
+        (setq levi/agenda-files-last-scan now
+              org-agenda-files
+              (directory-files-recursively org-directory org-agenda-file-regexp)))))
+  ;; Force an initial scan, then advise the single accessor org uses for the
+  ;; file list so every agenda entry point benefits.
+  (levi/refresh-org-agenda-files)
+  (advice-add 'org-agenda-files :before #'levi/refresh-org-agenda-files)
+  (setq org-default-notes-file levi/agenda-file)
 
   (require 'ob-html-chrome)
   (require 'ox-beamer)
@@ -1328,17 +1761,20 @@ Use before triggering `org-capture' to begin recording early."
 %U
 %i
 " :prepend t)
-          ("c" "Meeting Capture" entry
+          ("c" "Meeting Capture" plain
            (function org-journal-find-location)
            "%(princ levi/capture-star-prefix) %^{Title} :MEETING:%^G
 :PROPERTIES:
 :CAPTURED: %U
 :END:
 
+%(meeting-capture-org-audio-link)
+%(meeting-capture-org-transcript-link)
+
 (meeting-capture: transcription pending…)
 
 %?
-" :prepend t :hook meeting-capture-org-capture-start)
+" :hook meeting-capture-org-capture-start)
           ("l" "Link" plain
            (function org-journal-find-location)
            "%(princ levi/capture-star-prefix) Link: %(org-cliplink-capture) :LINKS:%^G
@@ -1615,6 +2051,10 @@ Export the current org buffer to a styled .docx matching the established
 bi-weekly format. Available in the export dispatcher via =C-c C-e w w=.
 
 Requires =python-docx= installed for =/opt/homebrew/bin/python3=.
+
+This is made possible by having a well structured project folder.
+- Meta AI Second Brain: https://medium.com/@AnalyticsAtMeta/how-we-built-an-ai-second-brain-for-60k-knowledge-workers-78c507dd795b
+- PARA Method: https://fortelabs.com/blog/para/
 
 #+BEGIN_SRC emacs-lisp
 (defvar u/org-to-docx-script

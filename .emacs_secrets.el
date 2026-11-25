@@ -21,7 +21,7 @@
 ;; --- Azure OpenAI (gptel ST Azure backend + aider/aidermacs) ---
 (setenv "GPTEL_AZURE_HOST"      (my/pass "azure/base-url"))   ;; bare host, no scheme
 (setenv "AZURE_OPENAI_API_KEY"  (my/pass "azure/api-key"))
-(setenv "AZURE_OPENAI_API_BASE" (concat "https://" (my/pass "azure/base-url")))
+(setenv "AZURE_OPENAI_API_BASE" (my/pass "azure/base-url"))
 (setenv "AZURE_OPENAI_API_VERSION" (my/pass "azure/api-version"))
 
 ;;; .emacs_secrets.el ends here

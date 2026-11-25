@@ -13,8 +13,17 @@
 (package! claude-code-ide
   :recipe (:host github :repo "manzaltu/claude-code-ide.el"))
 (package! cyberpunk-theme)
+(package! d2-mode)
 (package! dap-mode)
 (package! dash)
+(package! dbt-mode
+  ;; dbt-mode tags its polymode macro calls (define-hostmode, etc.) with
+  ;; ;;;###autoload. Those macros come from polymode, but the generated
+  ;; autoloads file is loaded before polymode, causing
+  ;; `void-function (define-hostmode)'. Skip autoload generation and load it
+  ;; lazily from config instead (which `require's polymode properly).
+  :recipe (:host github :repo "CyberShadow/dbt-mode"
+           :build (:not autoloads)))
 (package! dimmer
   :recipe (:host github :repo "gonewest818/dimmer.el"))
 (package! docker)
