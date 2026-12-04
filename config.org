@@ -228,10 +228,11 @@ buffers (where doom-modeline isn't used)."
           (lambda () (setq-local pixel-scroll-precision-mode nil)))
 
 ;; vterm implements no mouse reporting, so the wheel can't reach a full-screen
-;; TUI. Send pi's scroll keys instead - but only when a child program (pi, less,
-;; htop) actually owns the pty; at a bare shell prompt the wheel keeps native
-;; Emacs scrolling. `process-running-child-p' returns that child's pid, or nil
-;; when the shell itself is in the foreground.
+;; TUI. Send pi's scroll keys instead - but only when a program that actually
+;; owns the screen holds the pty. A bare shell prompt, a dev server or a build
+;; watcher keeps native Emacs wheel scrolling, so escape sequences are never
+;; echoed as junk. `process-running-child-p' gives the foreground child's pid
+;; and `process-attributes' its command, both without spawning anything.
 ;; One line per event, because a trackpad flick fires 30+ wheel events; the
 ;; keys are shift+up/shift+down, bound to tui.altScreen.lineUp/lineDown in
 ;; ~/.pi/agent/keybindings.json. vterm-send-key is the only call that emits a
@@ -239,6 +240,28 @@ buffers (where doom-modeline isn't used)."
 ;; Trackpad wheel events carry a pixel delta in (nth 4 event); converting it to
 ;; lines keeps flick momentum instead of crawling one line per event. Capped so
 ;; a hard flick can't flood the pty.
+(defvar my/vterm-tui-programs
+  '("pi" "claude" "codex" "nvim" "vim" "vi" "less" "more" "man" "htop" "btop"
+    "top" "fzf" "lazygit" "tig" "k9s" "ssh" "emacs")
+  "Programs that own the screen and scroll on shift+up/shift+down.
+Anything else keeps native Emacs wheel scrolling.")
+
+(defvar-local my/vterm--child nil
+  "Cache of (PID . PROGRAM) for this buffer's foreground child.")
+
+(defun my/vterm--tui-p ()
+  "Non-nil when a program in `my/vterm-tui-programs' holds this buffer's pty."
+  (when-let* ((pid (and (process-live-p vterm--process)
+                        (ignore-errors
+                          (process-running-child-p vterm--process)))))
+    (unless (eq pid (car my/vterm--child))
+      (let* ((attrs (process-attributes pid))
+             (cmd (or (car (split-string (or (alist-get 'args attrs) "") " " t))
+                      (alist-get 'comm attrs)
+                      "")))
+        (setq my/vterm--child (cons pid (file-name-nondirectory cmd)))))
+    (and (member (cdr my/vterm--child) my/vterm-tui-programs) t)))
+
 (defun my/vterm--wheel-lines (event)
   "Number of lines EVENT should scroll, from its pixel delta when present."
   (let* ((delta (and (consp event) (nth 4 event)))
@@ -249,8 +272,7 @@ buffers (where doom-modeline isn't used)."
 
 (defun my/vterm-wheel (key)
   "Send shift+KEY to the terminal in a full-screen TUI, else scroll Emacs."
-  (if (and (process-live-p vterm--process)
-           (ignore-errors (process-running-child-p vterm--process)))
+  (if (my/vterm--tui-p)
       (dotimes (_ (my/vterm--wheel-lines last-input-event))
         (vterm-send-key key t))
     (mwheel-scroll last-command-event)))
